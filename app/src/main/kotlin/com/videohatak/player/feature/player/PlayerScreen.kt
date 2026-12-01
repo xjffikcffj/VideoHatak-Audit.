@@ -331,8 +331,10 @@ fun PlayerScreen(
         }
     }
 
-    DisposableEffect(orientationMode) {
-        activity?.requestedOrientation = orientationMode.activityOrientation
+    DisposableEffect(orientationMode, isInPipMode) {
+        if (!isInPipMode) {
+            activity?.requestedOrientation = orientationMode.activityOrientation
+        }
         onDispose { }
     }
 

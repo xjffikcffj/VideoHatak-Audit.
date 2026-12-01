@@ -635,29 +635,29 @@ class LibraryPerformanceAndRotationVerificationTest {
     }
 
     @Test
-    fun mainAppOrientation_syncAndPlayerExit_neverLeakPortraitOrLandscapeToMainScreens() {
-        assertEquals(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR, MainActivity.MAIN_APP_ORIENTATION)
+    fun mainAppOrientation_syncAndPlayerExit_restoresPortraitOnMainScreens() {
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, MainActivity.MAIN_APP_ORIENTATION)
 
-        // When outside player and requestedOrientation drifted (e.g. PORTRAIT), MainActivity restores FULL_SENSOR
+        // When outside player and requestedOrientation drifted (e.g. FULL_SENSOR or LANDSCAPE), MainActivity restores PORTRAIT
         assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR,
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
             MainActivity.resolveOrientationSyncTarget(
                 isInPlayerScreen = false,
-                currentRequestedOrientation = PlayerOrientationMode.PORTRAIT.activityOrientation
+                currentRequestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
             )
         )
         assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR,
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
             MainActivity.resolveOrientationSyncTarget(
                 isInPlayerScreen = false,
                 currentRequestedOrientation = PlayerOrientationMode.LANDSCAPE.activityOrientation
             )
         )
-        // Already FULL_SENSOR -> no redundant binder update
+        // Already PORTRAIT -> no redundant binder update
         assertNull(
             MainActivity.resolveOrientationSyncTarget(
                 isInPlayerScreen = false,
-                currentRequestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                currentRequestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             )
         )
         // Inside player -> MainActivity must NOT override player's selected orientation mode
@@ -673,13 +673,26 @@ class LibraryPerformanceAndRotationVerificationTest {
                 currentRequestedOrientation = PlayerOrientationMode.LANDSCAPE.activityOrientation
             )
         )
+        assertNull(
+            MainActivity.resolveOrientationSyncTarget(
+                isInPlayerScreen = true,
+                currentRequestedOrientation = PlayerOrientationMode.AUTO.activityOrientation
+            )
+        )
 
-        // Exiting PlayerScreen hosted by MainActivity ALWAYS restores FULL_SENSOR regardless of player lock
+        // Exiting PlayerScreen hosted by MainActivity ALWAYS restores static PORTRAIT regardless of player lock/sensor before player
         assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR,
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
             resolveOrientationRestoreOnExitPlayer(
                 isMainActivity = true,
-                orientationBeforePlayer = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                orientationBeforePlayer = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            )
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            resolveOrientationRestoreOnExitPlayer(
+                isMainActivity = true,
+                orientationBeforePlayer = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             )
         )
     }

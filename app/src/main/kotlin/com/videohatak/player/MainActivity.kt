@@ -271,6 +271,7 @@ class MainActivity : FragmentActivity() {
                                     IntentSenderRequest.Builder(event.intentSender).build()
                                 )
                             }.onFailure {
+                                libraryViewModel.onWritePermissionGranted(false)
                                 uiScope.launch {
                                     snackbarHostState.showSnackbar("تعذر فتح نافذة إذن تعديل الملف")
                                 }
@@ -513,6 +514,7 @@ class MainActivity : FragmentActivity() {
             fun stopVaultPlaybackImmediatelyIfNeeded() {
                 if (isVaultPlaybackOngoing()) {
                     activeVideoForPlayback = null
+                    activeContextVideos = emptyList()
                     activeVideoState = null
                     playerViewModel.stopPlaybackCompletely()
                     VideoPlaybackService.stopAndCancelNotification(this@MainActivity)
@@ -794,6 +796,7 @@ class MainActivity : FragmentActivity() {
                                 if (exitingVault) {
                                     playerViewModel.stopPlaybackCompletely()
                                     VideoPlaybackService.stopAndCancelNotification(this@MainActivity)
+                                    activeContextVideos = emptyList()
                                 }
                                 activeVideoForPlayback = null
                             }
@@ -1053,7 +1056,7 @@ class MainActivity : FragmentActivity() {
                                 onVaultVideoClick = { vaultVideo ->
                                     // Never show notifications or PiP for Vault playback
                                     vaultViewModel.recordUserActivity()
-                                    activeContextVideos = emptyList()
+                                    activeContextVideos = vaultVideos.map { it.toVideoItem() }
                                     activeVideoForPlayback = vaultVideo.toVideoItem()
                                 },
                                 onVaultRenameVideo = vaultViewModel::renameVideo,
@@ -1132,6 +1135,7 @@ class MainActivity : FragmentActivity() {
         playerViewModel.setPipActive(isInPictureInPictureMode)
         if (!isInPictureInPictureMode) {
             playerViewModel.setControlsVisible(true)
+            syncMainScreenOrientation()
         }
     }
 
@@ -1201,7 +1205,7 @@ class MainActivity : FragmentActivity() {
     }
 
     companion object {
-        internal const val MAIN_APP_ORIENTATION: Int = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        internal const val MAIN_APP_ORIENTATION: Int = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
 
         internal fun resolveOrientationSyncTarget(
             isInPlayerScreen: Boolean,

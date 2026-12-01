@@ -26,6 +26,7 @@ import com.videohatak.player.core.vault.model.VaultHiddenOriginal
 import com.videohatak.player.core.vault.model.VaultOriginalReference
 import com.videohatak.player.core.vault.model.VaultOriginalStorageType
 import com.videohatak.player.core.vault.model.VaultVideo
+import com.videohatak.player.core.vault.thumbnail.VaultThumbnailLoader
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -587,6 +588,7 @@ class VaultRepositoryImpl internal constructor(
         } else {
             _lastActivityTimestampMs = 0L
             _vaultVideos.value = emptyList()
+            runCatching { VaultThumbnailLoader.clearAll(context) }
         }
     }
 
@@ -612,6 +614,7 @@ class VaultRepositoryImpl internal constructor(
     override val vaultCount: StateFlow<Int> = _vaultCount.asStateFlow()
 
     private fun loadInitialHiddenEntries(): List<VaultHiddenOriginal> {
+        runCatching { VaultThumbnailLoader.clearAll(context) }
         runCatching {
             reconcileLifecycleStatesLocked(runStorageCleanup = false)
         }.onFailure { err ->
@@ -2702,6 +2705,7 @@ class VaultRepositoryImpl internal constructor(
                             runCatching { stagedFile.delete() }
                         }
 
+                        runCatching { VaultThumbnailLoader.evictVideo(id) }
                         _vaultError.value = null
                         recordActivity()
                         refreshLocked()
@@ -2804,6 +2808,7 @@ class VaultRepositoryImpl internal constructor(
             if (stagedFile != null && stagedFile.exists()) {
                 runCatching { stagedFile.delete() }
             }
+            runCatching { VaultThumbnailLoader.evictVideo(id) }
             _vaultError.value = null
             recordActivity()
             refreshLocked()

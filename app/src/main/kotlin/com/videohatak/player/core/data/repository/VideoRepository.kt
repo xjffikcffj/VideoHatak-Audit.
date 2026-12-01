@@ -10,6 +10,7 @@ import android.database.ContentObserver
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
@@ -25,6 +26,7 @@ import com.videohatak.player.core.model.VideoSortField
 import com.videohatak.player.core.model.VideoSortOrder
 import com.videohatak.player.core.permission.PermissionHelper
 import com.videohatak.player.core.playlist.db.VideoHatakDatabaseHelper
+import com.videohatak.player.core.trash.model.TrashItem
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -66,6 +68,11 @@ sealed interface PendingVideoFileOp {
         val failedCount: Int = 0
     ) : PendingVideoFileOp
     data class DeletePermanent(val video: VideoItem, val trashItemId: Long? = null) : PendingVideoFileOp
+    data class MoveToTrash(
+        val consentVideos: List<VideoItem>,
+        val unsupportedLocalOnlyVideos: List<VideoItem> = emptyList()
+    ) : PendingVideoFileOp
+    data class RestoreFromTrash(val trashItem: TrashItem) : PendingVideoFileOp
     data class DeleteVaultOriginals(
         val pendingUris: List<Uri>,
         val encryptedCount: Int,
@@ -489,13 +496,25 @@ class LocalVideoRepositoryImpl(
         }
 
         val storeCheckResult: MediaExistenceResult? = try {
-            val found = contentResolver.query(
-                video.contentUri,
-                arrayOf(MediaStore.Video.Media._ID),
-                null,
-                null,
-                null
-            )?.use { cursor -> cursor.count > 0 } ?: false
+            val found = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isMediaStoreUri(video.contentUri)) {
+                val queryArgs = Bundle().apply {
+                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                }
+                contentResolver.query(
+                    video.contentUri,
+                    arrayOf(MediaStore.Video.Media._ID),
+                    queryArgs,
+                    null
+                )?.use { cursor -> cursor.count > 0 } ?: false
+            } else {
+                contentResolver.query(
+                    video.contentUri,
+                    arrayOf(MediaStore.Video.Media._ID),
+                    null,
+                    null,
+                    null
+                )?.use { cursor -> cursor.count > 0 } ?: false
+            }
             if (found) MediaExistenceResult.Exists else null
         } catch (_: SecurityException) {
             MediaExistenceResult.Unverifiable("تعذر التحقق من الملف بسبب قيود الصلاحيات")

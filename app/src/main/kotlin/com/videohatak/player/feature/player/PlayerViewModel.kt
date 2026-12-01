@@ -389,15 +389,18 @@ class PlayerViewModel(
         safeThumbnailManager?.setVideoUri(video.contentUri)
         val targetUri = video.contentUri.toString()
 
-        val canQueueContext = video.bucketId != "secure_vault" &&
-            contextVideos.size > 1 &&
-            contextVideos.any { it.id == video.id }
-
-        if (canQueueContext) {
-            val validContext = VaultHiddenMatcher.filterVisibleVideos(
-                contextVideos.filter { it.bucketId != "secure_vault" },
+        val isTargetVault = MediaNotificationPrivacy.isVaultVideo(video)
+        val validContext = if (isTargetVault) {
+            contextVideos.filter { MediaNotificationPrivacy.isVaultVideo(it) }
+        } else {
+            VaultHiddenMatcher.filterVisibleVideos(
+                contextVideos.filterNot { MediaNotificationPrivacy.isVaultVideo(it) },
                 hidden
             )
+        }
+        val canQueueContext = validContext.size > 1 && validContext.any { it.id == video.id }
+
+        if (canQueueContext) {
             val startIndex = validContext.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
             playlistVideos = validContext
             val activeMode = currentAuthoritativePlaybackMode()
@@ -719,6 +722,11 @@ class PlayerViewModel(
     fun toggleAudioOnlyMode(): Boolean = playerManager.toggleAudioOnlyMode()
 
     fun updateActiveVideo(updated: VideoItem) {
+        if (playlistVideos.any { it.id == updated.id || it.contentUri == updated.contentUri }) {
+            playlistVideos = playlistVideos.map { item ->
+                if (item.id == updated.id || item.contentUri == updated.contentUri) updated else item
+            }
+        }
         if (currentVideo?.id == updated.id || currentVideo?.contentUri == updated.contentUri) {
             currentVideo = updated
             playerManager.updateActiveTitle(updated.id, updated.contentUri, updated.safeTitle)

@@ -15,7 +15,9 @@ import com.videohatak.player.core.model.VideoItem
 import com.videohatak.player.core.permission.PermissionHelper
 import com.videohatak.player.core.permission.VideoPermissionStatus
 import com.videohatak.player.core.trash.model.TrashItem
+import com.videohatak.player.core.trash.repository.TrashMoveResult
 import com.videohatak.player.core.trash.repository.TrashRepository
+import com.videohatak.player.core.trash.repository.TrashRestoreResult
 import com.videohatak.player.core.diagnostics.PerformanceDiagnostics
 import com.videohatak.player.core.vault.model.VaultHiddenMatcher
 import com.videohatak.player.core.vault.model.VaultHiddenOriginal
@@ -507,14 +509,7 @@ class LibraryViewModel(
                 _events.tryEmit(LibraryUiEvent.ShowMessage("\"${video.safeTitle}\" موجود بالفعل في سلة المحذوفات"))
                 return@launch
             }
-            val saved = trashRepository?.moveToTrash(video)
-            if (saved != null) {
-                _trashExistenceMap.value = _trashExistenceMap.value + (saved.id to MediaExistenceResult.Exists)
-                _events.tryEmit(LibraryUiEvent.ShowMessage("تم نقل \"${video.safeTitle}\" إلى سلة المحذوفات"))
-            } else {
-                val err = trashRepository?.trashError?.value ?: "تعذر نقل الفيديو إلى سلة المحذوفات"
-                _events.tryEmit(LibraryUiEvent.ShowMessage(err))
-            }
+            moveVideosToTrashInternal(listOf(video), singleTitle = video.safeTitle)
         }
     }
 
@@ -525,41 +520,77 @@ class LibraryViewModel(
             return
         }
         viewModelScope.launch {
-            var moved = 0
-            var failed = 0
-            val updates = LinkedHashMap<Long, MediaExistenceResult>()
-            val alreadyTrashed = trashedUrisFlow.value
-            for (video in videos) {
-                if (video.bucketId == "secure_vault" || video.contentUri.scheme.equals("vault", ignoreCase = true)) {
-                    failed++
-                    continue
-                }
-                if (video.contentUri.toString() in alreadyTrashed) {
-                    continue
-                }
-                val saved = trashRepository?.moveToTrash(video)
-                if (saved != null) {
-                    updates[saved.id] = MediaExistenceResult.Exists
-                    moved++
-                } else {
-                    failed++
-                }
+            moveVideosToTrashInternal(videos, singleTitle = null)
+        }
+    }
+
+    private suspend fun moveVideosToTrashInternal(
+        videos: List<VideoItem>,
+        singleTitle: String?
+    ) {
+        val repo = trashRepository
+        if (repo == null) {
+            _events.tryEmit(LibraryUiEvent.ShowMessage("خدمة سلة المحذوفات غير متاحة حاليًا"))
+            return
+        }
+        val alreadyTrashed = trashedUrisFlow.value
+        val validCandidates = videos.filterNot {
+            it.bucketId == "secure_vault" ||
+                it.contentUri.scheme.equals("vault", ignoreCase = true) ||
+                it.contentUri.toString() in alreadyTrashed
+        }
+        if (validCandidates.isEmpty()) {
+            val hasVault = videos.any {
+                it.bucketId == "secure_vault" || it.contentUri.scheme.equals("vault", ignoreCase = true)
             }
-            if (updates.isNotEmpty()) {
-                _trashExistenceMap.value = _trashExistenceMap.value + updates
-            }
-            val msg = when {
-                moved > 0 && failed == 0 -> "تم نقل $moved فيديو إلى سلة المحذوفات"
-                moved > 0 && failed > 0 -> "تم نقل $moved فيديو إلى السلة، وتعذر نقل $failed"
-                failed > 0 -> "تعذر نقل الفيديوهات المحددة إلى سلة المحذوفات"
-                else -> "الفيديوهات المحددة موجودة بالفعل في سلة المحذوفات"
+            val msg = if (hasVault) {
+                "لا يمكن نقل مقاطع الخزنة الخاصة إلى سلة المحذوفات"
+            } else {
+                "الفيديوهات المحددة موجودة بالفعل في سلة المحذوفات"
             }
             _events.tryEmit(LibraryUiEvent.ShowMessage(msg))
+            return
+        }
+
+        when (val result = repo.moveVideosToTrash(validCandidates)) {
+            is TrashMoveResult.Moved -> {
+                if (result.savedItems.isNotEmpty()) {
+                    _trashExistenceMap.value = _trashExistenceMap.value +
+                        result.savedItems.associate { it.id to MediaExistenceResult.Exists }
+                    loadVideos(force = true, includeTrashRefresh = false)
+                }
+                val msg = when {
+                    singleTitle != null && result.savedItems.isNotEmpty() ->
+                        "تم نقل \"$singleTitle\" إلى سلة المحذوفات"
+                    result.savedItems.isNotEmpty() && result.failedCount == 0 ->
+                        "تم نقل ${result.savedItems.size} فيديو إلى سلة المحذوفات"
+                    result.savedItems.isNotEmpty() && result.failedCount > 0 ->
+                        "تم نقل ${result.savedItems.size} فيديو إلى السلة، وتعذر نقل ${result.failedCount}"
+                    else -> "تعذر نقل الفيديوهات المحددة إلى سلة المحذوفات"
+                }
+                _events.tryEmit(LibraryUiEvent.ShowMessage(msg))
+            }
+            is TrashMoveResult.RequiresUserConsent -> {
+                if (result.alreadyMovedItems.isNotEmpty()) {
+                    _trashExistenceMap.value = _trashExistenceMap.value +
+                        result.alreadyMovedItems.associate { it.id to MediaExistenceResult.Exists }
+                    loadVideos(force = true, includeTrashRefresh = false)
+                }
+                pendingFileOp = PendingVideoFileOp.MoveToTrash(
+                    consentVideos = result.consentVideos,
+                    unsupportedLocalOnlyVideos = result.localOnlyVideos
+                )
+                _events.tryEmit(LibraryUiEvent.LaunchWritePermission(result.intentSender))
+            }
+            is TrashMoveResult.Failed -> {
+                _events.tryEmit(LibraryUiEvent.ShowMessage(result.message))
+            }
         }
     }
 
     fun refreshTrashStatus() {
         viewModelScope.launch {
+            val previousUris = trashItems.value.mapTo(HashSet()) { it.contentUri }
             trashRepository?.refresh()
             val items = trashItems.value
             val statusMap = LinkedHashMap<Long, MediaExistenceResult>(items.size)
@@ -567,6 +598,10 @@ class LibraryViewModel(
                 statusMap[item.id] = videoRepository.checkMediaExistence(item.toVideoItem())
             }
             _trashExistenceMap.value = statusMap
+            val currentUris = items.mapTo(HashSet()) { it.contentUri }
+            if (previousUris != currentUris && PermissionHelper.hasAnyAccess(_permissionStatus.value)) {
+                loadVideos(force = true, includeTrashRefresh = false)
+            }
         }
     }
 
@@ -580,13 +615,26 @@ class LibraryViewModel(
             when (val existence = videoRepository.checkMediaExistence(trashItem.toVideoItem())) {
                 MediaExistenceResult.Exists -> {
                     _trashExistenceMap.value = _trashExistenceMap.value + (trashItem.id to MediaExistenceResult.Exists)
-                    val restored = trashRepository?.restoreFromTrash(trashItem.id)
-                    if (restored != null) {
-                        loadVideos()
-                        _events.tryEmit(LibraryUiEvent.ShowMessage("تمت استعادة \"$label\""))
-                    } else {
-                        val err = trashRepository?.trashError?.value ?: "تعذر استعادة \"$label\" من سلة المحذوفات"
-                        _events.tryEmit(LibraryUiEvent.ShowMessage(err))
+                    when (val result = trashRepository?.restoreFromSystemTrash(trashItem.id)) {
+                        is TrashRestoreResult.Restored -> {
+                            _trashExistenceMap.value = _trashExistenceMap.value - trashItem.id
+                            loadVideos(force = true, includeTrashRefresh = false)
+                            _events.tryEmit(LibraryUiEvent.ShowMessage("تمت استعادة \"$label\""))
+                        }
+                        is TrashRestoreResult.RequiresUserConsent -> {
+                            pendingFileOp = PendingVideoFileOp.RestoreFromTrash(result.item)
+                            _events.tryEmit(LibraryUiEvent.LaunchWritePermission(result.intentSender))
+                        }
+                        is TrashRestoreResult.MissingOnDevice -> {
+                            _trashExistenceMap.value = _trashExistenceMap.value + (trashItem.id to MediaExistenceResult.Missing)
+                            _missingTrashItemPendingRemoval.value = trashItem
+                        }
+                        is TrashRestoreResult.Failed -> {
+                            _events.tryEmit(LibraryUiEvent.ShowMessage(result.message))
+                        }
+                        null -> {
+                            _events.tryEmit(LibraryUiEvent.ShowMessage("تعذر استعادة \"$label\" من سلة المحذوفات"))
+                        }
                     }
                 }
                 MediaExistenceResult.Missing -> {
@@ -790,6 +838,18 @@ class LibraryViewModel(
                         }
                         _events.tryEmit(LibraryUiEvent.ShowMessage(msg))
                     }
+                    is PendingVideoFileOp.MoveToTrash -> {
+                        _events.tryEmit(
+                            LibraryUiEvent.ShowMessage(
+                                "لم يتم منح موافقة النقل إلى سلة مهملات النظام — بقي الفيديو في مكانه الأصلي"
+                            )
+                        )
+                    }
+                    is PendingVideoFileOp.RestoreFromTrash -> {
+                        _events.tryEmit(
+                            LibraryUiEvent.ShowMessage("لم يتم منح موافقة استعادة الفيديو من سلة مهملات النظام")
+                        )
+                    }
                     else -> {
                         _events.tryEmit(LibraryUiEvent.ShowMessage("لم يتم منح صلاحية تعديل الملف"))
                     }
@@ -901,6 +961,75 @@ class LibraryViewModel(
                             result = verifyResult,
                             successMessage = "تم حذف الفيديو نهائيًا"
                         )
+                    }
+                }
+                is PendingVideoFileOp.MoveToTrash -> {
+                    when (
+                        val res = trashRepository?.finalizeMoveToTrashAfterConsent(
+                            consentVideos = op.consentVideos,
+                            localOnlyVideos = op.unsupportedLocalOnlyVideos,
+                            granted = true
+                        )
+                    ) {
+                        is TrashMoveResult.Moved -> {
+                            if (res.savedItems.isNotEmpty()) {
+                                _trashExistenceMap.value = _trashExistenceMap.value +
+                                    res.savedItems.associate { it.id to MediaExistenceResult.Exists }
+                                loadVideos(force = true, includeTrashRefresh = false)
+                            }
+                            val msg = when {
+                                res.savedItems.size == 1 && res.failedCount == 0 ->
+                                    "تم نقل \"${res.savedItems.first().title.ifBlank { res.savedItems.first().displayName }}\" إلى سلة المحذوفات"
+                                res.savedItems.isNotEmpty() && res.failedCount == 0 ->
+                                    "تم نقل ${res.savedItems.size} فيديو إلى سلة المحذوفات"
+                                res.savedItems.isNotEmpty() ->
+                                    "تم نقل ${res.savedItems.size} فيديو إلى السلة، وتعذر نقل ${res.failedCount}"
+                                else -> "تعذر نقل الفيديو إلى سلة المحذوفات"
+                            }
+                            _events.tryEmit(LibraryUiEvent.ShowMessage(msg))
+                        }
+                        is TrashMoveResult.RequiresUserConsent -> {
+                            pendingFileOp = PendingVideoFileOp.MoveToTrash(
+                                consentVideos = res.consentVideos,
+                                unsupportedLocalOnlyVideos = res.localOnlyVideos
+                            )
+                            _events.tryEmit(LibraryUiEvent.LaunchWritePermission(res.intentSender))
+                        }
+                        is TrashMoveResult.Failed -> {
+                            _events.tryEmit(LibraryUiEvent.ShowMessage(res.message))
+                        }
+                        null -> {
+                            _events.tryEmit(LibraryUiEvent.ShowMessage("تعذر إتمام النقل إلى سلة المحذوفات"))
+                        }
+                    }
+                }
+                is PendingVideoFileOp.RestoreFromTrash -> {
+                    val label = op.trashItem.title.ifBlank { op.trashItem.displayName }
+                    when (
+                        val res = trashRepository?.finalizeRestoreFromTrashAfterConsent(
+                            trashId = op.trashItem.id,
+                            granted = true
+                        )
+                    ) {
+                        is TrashRestoreResult.Restored -> {
+                            _trashExistenceMap.value = _trashExistenceMap.value - op.trashItem.id
+                            loadVideos(force = true, includeTrashRefresh = false)
+                            _events.tryEmit(LibraryUiEvent.ShowMessage("تمت استعادة \"$label\""))
+                        }
+                        is TrashRestoreResult.MissingOnDevice -> {
+                            _trashExistenceMap.value = _trashExistenceMap.value + (op.trashItem.id to MediaExistenceResult.Missing)
+                            _missingTrashItemPendingRemoval.value = op.trashItem
+                        }
+                        is TrashRestoreResult.RequiresUserConsent -> {
+                            pendingFileOp = PendingVideoFileOp.RestoreFromTrash(res.item)
+                            _events.tryEmit(LibraryUiEvent.LaunchWritePermission(res.intentSender))
+                        }
+                        is TrashRestoreResult.Failed -> {
+                            _events.tryEmit(LibraryUiEvent.ShowMessage(res.message))
+                        }
+                        null -> {
+                            _events.tryEmit(LibraryUiEvent.ShowMessage("تعذر استعادة \"$label\" من سلة المحذوفات"))
+                        }
                     }
                 }
             }

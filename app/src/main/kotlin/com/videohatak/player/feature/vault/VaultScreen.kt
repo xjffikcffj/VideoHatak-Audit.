@@ -1,8 +1,10 @@
 package com.videohatak.player.feature.vault
 
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -58,6 +60,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,8 +70,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -82,6 +89,7 @@ import com.videohatak.player.core.designsystem.theme.LocalWindowSizeClass
 import com.videohatak.player.core.vault.model.VaultVideo
 import com.videohatak.player.core.vault.security.VaultAutoLockTimeout
 import com.videohatak.player.core.vault.security.VaultPinHasher
+import com.videohatak.player.core.vault.thumbnail.VaultThumbnailLoader
 import com.videohatak.player.feature.vault.components.BatchDeleteVaultVideosDialog
 import com.videohatak.player.feature.vault.components.BatchRestoreVaultVideosDialog
 import com.videohatak.player.feature.vault.components.DeleteVaultVideoConfirmationDialog
@@ -132,6 +140,7 @@ fun VaultScreen(
     onUserInteraction: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val palette = LocalVideoHatakPalette.current
     var videoToRename by remember { mutableStateOf<VaultVideo?>(null) }
     var videoToRestore by remember { mutableStateOf<VaultVideo?>(null) }
@@ -144,10 +153,22 @@ fun VaultScreen(
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     val isSelectionMode = selectedVideoIds.isNotEmpty()
 
+    DisposableEffect(isUnlocked) {
+        if (!isUnlocked) {
+            VaultThumbnailLoader.clearAll(context)
+        }
+        onDispose {
+            if (!isUnlocked) {
+                VaultThumbnailLoader.clearAll(context)
+            }
+        }
+    }
+
     LaunchedEffect(isUnlocked) {
         if (isUnlocked) {
             showPinUnlockDialog = false
         } else {
+            VaultThumbnailLoader.clearAll(context)
             selectedVideoIds = emptySet()
             videoToRestore = null
             videoToDelete = null
@@ -763,6 +784,7 @@ fun VaultScreen(
                             val isSelected = video.id in selectedVideoIds
                             VaultVideoCard(
                                 video = video,
+                                isVaultUnlocked = isUnlocked,
                                 isSelectionMode = isSelectionMode,
                                 isSelected = isSelected,
                                 onClick = {
@@ -800,6 +822,7 @@ fun VaultScreen(
 @Composable
 fun VaultVideoCard(
     video: VaultVideo,
+    isVaultUnlocked: Boolean = true,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
     onClick: () -> Unit,
@@ -810,8 +833,31 @@ fun VaultVideoCard(
     onRetryDeleteOriginal: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val palette = LocalVideoHatakPalette.current
     var showMenu by remember { mutableStateOf(false) }
+    var thumbnail by remember(video.id) {
+        mutableStateOf<Bitmap?>(
+            if (isVaultUnlocked) VaultThumbnailLoader.getCached(video.id, isUnlocked = true) else null
+        )
+    }
+
+    LaunchedEffect(video.id, video.relativeEncryptedPath, isVaultUnlocked) {
+        if (!isVaultUnlocked) {
+            thumbnail = null
+            return@LaunchedEffect
+        }
+        val cached = VaultThumbnailLoader.getCached(video.id, isUnlocked = true)
+        if (cached != null) {
+            thumbnail = cached
+        } else {
+            thumbnail = VaultThumbnailLoader.loadThumbnail(
+                context = context,
+                video = video,
+                isUnlockedProvider = { isVaultUnlocked }
+            )
+        }
+    }
 
     Card(
         modifier = modifier
@@ -842,21 +888,60 @@ fun VaultVideoCard(
                         )
                     )
             ) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val liveThumbnail = if (isVaultUnlocked) thumbnail?.takeIf { !it.isRecycled } else null
+                if (liveThumbnail != null) {
+                    Image(
+                        bitmap = liveThumbnail.asImageBitmap(),
+                        contentDescription = video.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Black.copy(alpha = 0.25f),
+                                        Color.Transparent,
+                                        Color.Black.copy(alpha = 0.45f)
+                                    )
+                                )
+                            )
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(8.dp),
+                        shape = RoundedCornerShape(6.dp),
+                        color = palette.background.copy(alpha = 0.78f)
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Lock,
-                            contentDescription = null,
+                            contentDescription = "مشفر",
                             tint = palette.accent,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier
+                                .padding(4.dp)
+                                .size(14.dp)
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "مشفر AES-256",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.accent,
-                            fontWeight = FontWeight.Bold
-                        )
+                    }
+                } else {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "مشفر AES-256",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.accent,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
 

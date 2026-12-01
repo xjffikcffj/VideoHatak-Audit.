@@ -853,9 +853,9 @@ class TrueVaultAndStabilityVerificationTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun mainAppOrientation_allowsFullSensorAutoRotateAndPreservesPlayerModes() {
+    fun mainAppOrientation_locksPortraitOnMainScreensAndPreservesPlayerModes() {
         assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR,
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
             MainActivity.MAIN_APP_ORIENTATION
         )
         assertEquals(

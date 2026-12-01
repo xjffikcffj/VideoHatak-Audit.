@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface TrashMoveResult {
     data class Moved(
@@ -184,7 +185,7 @@ internal class AndroidSystemTrashGateway(
         val nonMediaStoreVideos = candidates.filterNot { isMediaStoreVideoUri(it.contentUri) }
 
         val alreadyTrashed = mutableListOf<VideoItem>()
-        val needsConsent = mutableListOf<VideoItem>()
+        val appManagedTrash = mutableListOf<VideoItem>()
         var missingCount = 0
 
         val trashValues = ContentValues().apply {
@@ -201,6 +202,9 @@ internal class AndroidSystemTrashGateway(
                 }
                 MediaStoreTrashState.ACTIVE,
                 MediaStoreTrashState.UNVERIFIABLE -> {
+                    // Attempt silent MediaStore trash only when the app owns the item.
+                    // Never launch MediaStore.createTrashRequest() on move so moving videos
+                    // to Trash works silently without per-action OS confirmation dialogs.
                     try {
                         contentResolver.update(video.contentUri, trashValues, null, null)
                     } catch (_: SecurityException) {
@@ -210,51 +214,25 @@ internal class AndroidSystemTrashGateway(
                         MediaStoreTrashState.TRASHED -> alreadyTrashed.add(video)
                         MediaStoreTrashState.NOT_FOUND -> missingCount++
                         MediaStoreTrashState.ACTIVE,
-                        MediaStoreTrashState.UNVERIFIABLE -> needsConsent.add(video)
+                        MediaStoreTrashState.UNVERIFIABLE -> appManagedTrash.add(video)
                     }
                 }
             }
         }
 
-        if (needsConsent.isNotEmpty()) {
-            return try {
-                val pi = MediaStore.createTrashRequest(
-                    contentResolver,
-                    needsConsent.map { it.contentUri },
-                    true
-                )
-                GatewayTrashRequestOutcome.NeedsConsent(
-                    intentSender = pi.intentSender,
-                    consentVideos = needsConsent,
-                    alreadyTrashedVideos = alreadyTrashed,
-                    localOnlyVideos = nonMediaStoreVideos
-                )
-            } catch (e: Exception) {
-                if (alreadyTrashed.isEmpty() && nonMediaStoreVideos.isEmpty()) {
-                    GatewayTrashRequestOutcome.Failed(
-                        e.localizedMessage?.takeIf { it.isNotBlank() }
-                            ?: "تعذر طلب موافقة النظام لنقل الفيديو إلى سلة المهملات"
-                    )
-                } else {
-                    GatewayTrashRequestOutcome.Completed(
-                        trashedVideos = alreadyTrashed,
-                        localOnlyVideos = nonMediaStoreVideos,
-                        failedCount = missingCount + needsConsent.size
-                    )
-                }
-            }
-        }
+        val combinedLocalTrash = (nonMediaStoreVideos + appManagedTrash)
+            .distinctBy { it.contentUri.toString() }
 
-        if (alreadyTrashed.isEmpty() && nonMediaStoreVideos.isEmpty()) {
+        if (alreadyTrashed.isEmpty() && combinedLocalTrash.isEmpty()) {
             return GatewayTrashRequestOutcome.Failed(
                 if (missingCount > 0) "ملف الفيديو غير موجود على الجهاز"
-                else "تعذر نقل الفيديو إلى سلة مهملات النظام"
+                else "تعذر نقل الفيديو إلى سلة المحذوفات"
             )
         }
 
         return GatewayTrashRequestOutcome.Completed(
             trashedVideos = alreadyTrashed,
-            localOnlyVideos = nonMediaStoreVideos,
+            localOnlyVideos = combinedLocalTrash,
             failedCount = missingCount
         )
     }
@@ -289,13 +267,19 @@ internal class AndroidSystemTrashGateway(
         } catch (_: Exception) {
         }
 
-        when (inspectMediaStoreTrashState(item.contentUri)) {
+        val stateAfterSilentUpdate = inspectMediaStoreTrashState(item.contentUri)
+        when (stateAfterSilentUpdate) {
             MediaStoreTrashState.ACTIVE -> return GatewayRestoreRequestOutcome.Restored
             MediaStoreTrashState.NOT_FOUND -> return GatewayRestoreRequestOutcome.MissingOnDevice
-            MediaStoreTrashState.TRASHED,
-            MediaStoreTrashState.UNVERIFIABLE -> Unit
+            MediaStoreTrashState.UNVERIFIABLE -> return GatewayRestoreRequestOutcome.Failed(
+                "تعذر التحقق من حالة الملف لاستعادته بسبب قيود الصلاحيات"
+            )
+            MediaStoreTrashState.TRASHED -> Unit
         }
 
+        // Only request OS trash-restore consent when the file is genuinely marked IS_TRASHED=1
+        // in Android MediaStore by another app (Android 11+ prohibits silent IS_TRASHED=0 on
+        // non-owner MediaStore rows without user consent).
         return try {
             val pi = MediaStore.createTrashRequest(contentResolver, listOf(uri), false)
             GatewayRestoreRequestOutcome.NeedsConsent(pi.intentSender)
@@ -534,6 +518,7 @@ class TrashRepositoryImpl internal constructor(
     )
 
     private val mutex = Mutex()
+    private val systemSyncedTrashedUris = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var hasLoadedInitial: Boolean = preloadSync
@@ -635,17 +620,29 @@ class TrashRepositoryImpl internal constructor(
         val externalUris = externalTrashed.mapTo(HashSet(externalTrashed.size.coerceAtLeast(1))) { it.contentUri }
 
         for (ext in externalTrashed) {
-            if (ext.contentUri.isNotBlank() && ext.contentUri !in existingByUri) {
-                runCatching { dbStore.insertTrashItem(ext) }
+            if (ext.contentUri.isNotBlank()) {
+                systemSyncedTrashedUris.add(ext.contentUri)
+                if (ext.contentUri !in existingByUri) {
+                    runCatching { dbStore.insertTrashItem(ext) }
+                }
             }
         }
 
         for (dbItem in currentDbItems) {
             if (isMediaStoreUriString(dbItem.contentUri) && dbItem.contentUri !in externalUris) {
                 when (gateway.inspectMediaStoreTrashState(dbItem.contentUri)) {
-                    MediaStoreTrashState.ACTIVE,
                     MediaStoreTrashState.NOT_FOUND -> {
+                        systemSyncedTrashedUris.remove(dbItem.contentUri)
                         runCatching { dbStore.deleteTrashItemById(dbItem.id) }
+                    }
+                    MediaStoreTrashState.ACTIVE -> {
+                        // Only prune ACTIVE records that actually originated from OS system trash
+                        // (and were later restored externally in Gallery). App-managed trashed videos
+                        // stay ACTIVE in MediaStore intentionally and must remain in VideoHatak Trash.
+                        if (dbItem.contentUri in systemSyncedTrashedUris) {
+                            systemSyncedTrashedUris.remove(dbItem.contentUri)
+                            runCatching { dbStore.deleteTrashItemById(dbItem.id) }
+                        }
                     }
                     MediaStoreTrashState.TRASHED,
                     MediaStoreTrashState.UNVERIFIABLE -> Unit
@@ -735,6 +732,8 @@ class TrashRepositoryImpl internal constructor(
                             _trashError.value = "تعذر تسجيل الفيديوهات في سلة المحذوفات"
                             TrashMoveResult.Failed(_trashError.value ?: "تعذر النقل إلى سلة المحذوفات")
                         } else {
+                            outcome.trashedVideos.forEach { systemSyncedTrashedUris.add(it.contentUri.toString()) }
+                            outcome.localOnlyVideos.forEach { systemSyncedTrashedUris.remove(it.contentUri.toString()) }
                             _trashError.value = null
                             TrashMoveResult.Moved(savedItems = saved, failedCount = outcome.failedCount)
                         }
@@ -750,6 +749,7 @@ class TrashRepositoryImpl internal constructor(
                     } else {
                         emptyList()
                     }
+                    outcome.alreadyTrashedVideos.forEach { systemSyncedTrashedUris.add(it.contentUri.toString()) }
                     TrashMoveResult.RequiresUserConsent(
                         intentSender = outcome.intentSender,
                         consentVideos = outcome.consentVideos,
@@ -796,6 +796,8 @@ class TrashRepositoryImpl internal constructor(
                     _trashError.value = msg
                     TrashMoveResult.Failed(msg)
                 } else {
+                    verifiedMediaStore.forEach { systemSyncedTrashedUris.add(it.contentUri.toString()) }
+                    localOnlyVideos.forEach { systemSyncedTrashedUris.remove(it.contentUri.toString()) }
                     _trashError.value = null
                     TrashMoveResult.Moved(savedItems = saved, failedCount = failedMediaStoreCount)
                 }
@@ -866,6 +868,7 @@ class TrashRepositoryImpl internal constructor(
                     try {
                         val deletedRows = dbStore.deleteTrashItemById(trashId)
                         if (deletedRows > 0) {
+                            systemSyncedTrashedUris.remove(existing.contentUri)
                             _trashError.value = null
                             loadFromDbSync()
                             TrashRestoreResult.Restored(existing)
@@ -918,6 +921,7 @@ class TrashRepositoryImpl internal constructor(
                     try {
                         val deletedRows = dbStore.deleteTrashItemById(trashId)
                         if (deletedRows > 0) {
+                            systemSyncedTrashedUris.remove(existing.contentUri)
                             _trashError.value = null
                             loadFromDbSync()
                             TrashRestoreResult.Restored(existing)
@@ -949,7 +953,11 @@ class TrashRepositoryImpl internal constructor(
         mutex.withLock {
             ensureLoadedLocked()
             try {
+                val targetUri = _trashItems.value.firstOrNull { it.id == trashId }?.contentUri
                 val rows = dbStore.deleteTrashItemById(trashId)
+                if (rows > 0 && targetUri != null) {
+                    systemSyncedTrashedUris.remove(targetUri)
+                }
                 _trashError.value = null
                 loadFromDbSync()
                 rows > 0
@@ -965,6 +973,7 @@ class TrashRepositoryImpl internal constructor(
         mutex.withLock {
             try {
                 dbStore.clearAllTrashItems()
+                systemSyncedTrashedUris.clear()
                 _trashError.value = null
                 loadFromDbSync()
             } catch (e: Exception) {

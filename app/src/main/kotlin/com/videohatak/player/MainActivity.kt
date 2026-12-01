@@ -572,7 +572,9 @@ class MainActivity : FragmentActivity() {
                                     originalSizeBytes = target.sizeBytes.takeIf { it > 0L },
                                     originalDateModifiedSec = target.dateModifiedSec.takeIf { it > 0L },
                                     originalMediaStoreId = target.id.takeIf { it > 0L },
-                                    originalFilePath = target.path.takeIf { it.isNotBlank() }
+                                    originalFilePath = target.path.takeIf { it.isNotBlank() },
+                                    originalDateAddedSec = target.dateAddedSec.takeIf { it > 0L },
+                                    originalTitle = target.title.takeIf { it.isNotBlank() }
                                 )
                             ) {
                                 is VaultImportOutcome.Imported -> {

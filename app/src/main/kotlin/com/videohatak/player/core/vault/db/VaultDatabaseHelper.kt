@@ -54,7 +54,7 @@ class VaultDatabaseHelper(context: Context) : SQLiteOpenHelper(
 ), VaultDatabaseStore {
     companion object {
         private const val DATABASE_NAME = "videohatak_vault.db"
-        const val DATABASE_VERSION = 5
+        const val DATABASE_VERSION = 6
 
         const val TABLE_VAULT = "vault_videos"
         const val COLUMN_ID = "id"
@@ -86,6 +86,10 @@ class VaultDatabaseHelper(context: Context) : SQLiteOpenHelper(
         // True Private Vault deletion & restore tracking columns (v5)
         const val COLUMN_ORIGINAL_DELETE_VERIFIED = "original_delete_verified"
         const val COLUMN_PUBLIC_RESTORED_URI = "public_restored_uri"
+
+        // Original library ordering & title metadata columns (v6)
+        const val COLUMN_ORIGINAL_DATE_ADDED_SEC = "original_date_added_sec"
+        const val COLUMN_ORIGINAL_TITLE = "original_title"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -120,7 +124,9 @@ class VaultDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 $COLUMN_STATE_UPDATED_AT_MS INTEGER NOT NULL DEFAULT 0,
                 $COLUMN_LAST_ERROR TEXT NOT NULL DEFAULT '',
                 $COLUMN_ORIGINAL_DELETE_VERIFIED INTEGER NOT NULL DEFAULT 0,
-                $COLUMN_PUBLIC_RESTORED_URI TEXT NOT NULL DEFAULT ''
+                $COLUMN_PUBLIC_RESTORED_URI TEXT NOT NULL DEFAULT '',
+                $COLUMN_ORIGINAL_DATE_ADDED_SEC INTEGER NOT NULL DEFAULT 0,
+                $COLUMN_ORIGINAL_TITLE TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -207,6 +213,17 @@ class VaultDatabaseHelper(context: Context) : SQLiteOpenHelper(
                     }
                 }
             }
+            if (oldVersion < 6 && newVersion >= 6) {
+                val v6Columns = listOf(
+                    COLUMN_ORIGINAL_DATE_ADDED_SEC to "INTEGER NOT NULL DEFAULT 0",
+                    COLUMN_ORIGINAL_TITLE to "TEXT NOT NULL DEFAULT ''"
+                )
+                for ((colName, colDef) in v6Columns) {
+                    if (!db.hasColumn(TABLE_VAULT, colName)) {
+                        db.execSQL("ALTER TABLE $TABLE_VAULT ADD COLUMN $colName $colDef")
+                    }
+                }
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -261,6 +278,8 @@ class VaultDatabaseHelper(context: Context) : SQLiteOpenHelper(
             put(COLUMN_LAST_ERROR, video.lastError ?: "")
             put(COLUMN_ORIGINAL_DELETE_VERIFIED, if (video.originalDeleteVerified) 1 else 0)
             put(COLUMN_PUBLIC_RESTORED_URI, video.publicRestoredUri)
+            put(COLUMN_ORIGINAL_DATE_ADDED_SEC, video.originalDateAddedSec)
+            put(COLUMN_ORIGINAL_TITLE, video.originalTitle)
         }
         return db.insertWithOnConflict(TABLE_VAULT, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -429,6 +448,8 @@ class VaultDatabaseHelper(context: Context) : SQLiteOpenHelper(
         val lastErrorIdx = cursor.getColumnIndex(COLUMN_LAST_ERROR)
         val origDelVerifiedIdx = cursor.getColumnIndex(COLUMN_ORIGINAL_DELETE_VERIFIED)
         val pubRestoredUriIdx = cursor.getColumnIndex(COLUMN_PUBLIC_RESTORED_URI)
+        val origAddedIdx = cursor.getColumnIndex(COLUMN_ORIGINAL_DATE_ADDED_SEC)
+        val origTitleIdx = cursor.getColumnIndex(COLUMN_ORIGINAL_TITLE)
 
         val createdAt = cursor.getLong(cursor.getColumnIndexOrThrow(COLUMN_CREATED_AT))
         return VaultVideo(
@@ -463,7 +484,9 @@ class VaultDatabaseHelper(context: Context) : SQLiteOpenHelper(
             } else createdAt,
             lastError = if (lastErrorIdx != -1) cursor.getString(lastErrorIdx)?.ifBlank { null } else null,
             originalDeleteVerified = if (origDelVerifiedIdx != -1) cursor.getInt(origDelVerifiedIdx) == 1 else false,
-            publicRestoredUri = if (pubRestoredUriIdx != -1) cursor.getString(pubRestoredUriIdx).orEmpty() else ""
+            publicRestoredUri = if (pubRestoredUriIdx != -1) cursor.getString(pubRestoredUriIdx).orEmpty() else "",
+            originalDateAddedSec = if (origAddedIdx != -1 && !cursor.isNull(origAddedIdx)) cursor.getLong(origAddedIdx) else 0L,
+            originalTitle = if (origTitleIdx != -1) cursor.getString(origTitleIdx).orEmpty() else ""
         )
     }
 

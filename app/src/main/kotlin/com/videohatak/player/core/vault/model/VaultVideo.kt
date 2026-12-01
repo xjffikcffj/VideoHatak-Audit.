@@ -77,7 +77,9 @@ data class VaultOriginalReference(
     val originalDateModifiedSec: Long = 0L,
     val originalSha256: String = "",
     val storageType: VaultOriginalStorageType = VaultOriginalStorageType.UNKNOWN,
-    val uriPermissionFlags: Int = 0
+    val uriPermissionFlags: Int = 0,
+    val originalDateAddedSec: Long = 0L,
+    val originalTitle: String = ""
 )
 
 data class VaultHiddenOriginal(
@@ -279,7 +281,9 @@ data class VaultVideo(
     val stateUpdatedAtMs: Long = createdAtEpochMs,
     val lastError: String? = null,
     val originalDeleteVerified: Boolean = false,
-    val publicRestoredUri: String = ""
+    val publicRestoredUri: String = "",
+    val originalDateAddedSec: Long = 0L,
+    val originalTitle: String = ""
 ) {
     val title: String get() = displayName
     val fileSizeBytes: Long get() = encryptedSizeBytes

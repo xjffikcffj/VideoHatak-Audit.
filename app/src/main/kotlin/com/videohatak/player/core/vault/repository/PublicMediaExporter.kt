@@ -35,7 +35,9 @@ data class PublicExportRequest(
     val expectedSha256: String,
     val durationMs: Long = 0L,
     val width: Int = 0,
-    val height: Int = 0
+    val height: Int = 0,
+    val originalDateAddedSec: Long = 0L,
+    val originalDateModifiedSec: Long = 0L
 )
 
 sealed interface PublicExportOutcome {
@@ -182,7 +184,10 @@ class MediaStorePublicMediaExporter(
             rawMimeType = request.mimeType,
             rawRelativePath = request.relativePath
         )
-        val targetTitle = targetDisplayName.substringBeforeLast('.').ifBlank { targetDisplayName }
+        val cleanedExplicitTitle = ILLEGAL_NAME_CHARS.replace(request.title, "_").trim()
+        val targetTitle = cleanedExplicitTitle.ifBlank {
+            targetDisplayName.substringBeforeLast('.').ifBlank { targetDisplayName }
+        }
         val sdkInt = sdkIntProvider()
 
         return if (sdkInt >= Build.VERSION_CODES.Q) {
@@ -236,6 +241,12 @@ class MediaStorePublicMediaExporter(
 
         val uniqueDisplayName = resolveNonCollidingMediaStoreName(targetDisplayName, targetRelativePath)
         val nowSec = System.currentTimeMillis() / 1000L
+        val resolvedDateModifiedSec = request.originalDateModifiedSec.takeIf { it > 0L }
+            ?: request.originalDateAddedSec.takeIf { it > 0L }
+            ?: nowSec
+        val resolvedDateAddedSec = request.originalDateAddedSec.takeIf { it > 0L }
+            ?: request.originalDateModifiedSec.takeIf { it > 0L }
+            ?: nowSec
 
         var usedRelativePath = targetRelativePath
         var insertedUri = insertScopedVideoRow(
@@ -247,7 +258,8 @@ class MediaStorePublicMediaExporter(
             durationMs = request.durationMs,
             width = request.width,
             height = request.height,
-            nowSec = nowSec
+            dateAddedSec = resolvedDateAddedSec,
+            dateModifiedSec = resolvedDateModifiedSec
         )
         if (insertedUri == null && usedRelativePath != "${Environment.DIRECTORY_MOVIES}/") {
             usedRelativePath = "${Environment.DIRECTORY_MOVIES}/"
@@ -261,7 +273,8 @@ class MediaStorePublicMediaExporter(
                 durationMs = request.durationMs,
                 width = request.width,
                 height = request.height,
-                nowSec = nowSec
+                dateAddedSec = resolvedDateAddedSec,
+                dateModifiedSec = resolvedDateModifiedSec
             )
         }
         if (insertedUri == null) {
@@ -290,10 +303,19 @@ class MediaStorePublicMediaExporter(
                 throw IOException("عدم تطابق عدد البايتات المكتوبة في MediaStore ($writtenBytes / $expectedSize)")
             }
 
-            val publishValues = ContentValues().apply {
+            val publishValuesWithDates = ContentValues().apply {
                 put(MediaStore.Video.Media.IS_PENDING, 0)
+                put(MediaStore.Video.Media.DATE_ADDED, resolvedDateAddedSec)
+                put(MediaStore.Video.Media.DATE_MODIFIED, resolvedDateModifiedSec)
             }
-            val updatedRows = contentResolver.update(insertedUri, publishValues, null, null)
+            val updatedRows = try {
+                contentResolver.update(insertedUri, publishValuesWithDates, null, null)
+            } catch (_: IllegalArgumentException) {
+                val publishValuesOnly = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                }
+                contentResolver.update(insertedUri, publishValuesOnly, null, null)
+            }
             if (updatedRows <= 0) {
                 throw IOException("تعذر نشر الفيديو وإزالة حالة الانتظار (IS_PENDING)")
             }
@@ -332,7 +354,8 @@ class MediaStorePublicMediaExporter(
         durationMs: Long,
         width: Int,
         height: Int,
-        nowSec: Long
+        dateAddedSec: Long,
+        dateModifiedSec: Long
     ): Uri? {
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
@@ -341,8 +364,8 @@ class MediaStorePublicMediaExporter(
             put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
             put(MediaStore.Video.Media.SIZE, expectedSize)
             put(MediaStore.Video.Media.IS_PENDING, 1)
-            put(MediaStore.Video.Media.DATE_ADDED, nowSec)
-            put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
+            put(MediaStore.Video.Media.DATE_ADDED, dateAddedSec)
+            put(MediaStore.Video.Media.DATE_MODIFIED, dateModifiedSec)
             if (durationMs > 0L) put(MediaStore.Video.Media.DURATION, durationMs)
             if (width > 0) put(MediaStore.Video.Media.WIDTH, width)
             if (height > 0) put(MediaStore.Video.Media.HEIGHT, height)
@@ -447,6 +470,15 @@ class MediaStorePublicMediaExporter(
             }
 
             val nowSec = System.currentTimeMillis() / 1000L
+            val resolvedDateModifiedSec = request.originalDateModifiedSec.takeIf { it > 0L }
+                ?: request.originalDateAddedSec.takeIf { it > 0L }
+                ?: nowSec
+            val resolvedDateAddedSec = request.originalDateAddedSec.takeIf { it > 0L }
+                ?: request.originalDateModifiedSec.takeIf { it > 0L }
+                ?: nowSec
+            if (resolvedDateModifiedSec > 0L) {
+                runCatching { finalFile.setLastModified(resolvedDateModifiedSec * 1000L) }
+            }
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, finalFile.name)
                 put(MediaStore.Video.Media.TITLE, targetTitle)
@@ -454,8 +486,8 @@ class MediaStorePublicMediaExporter(
                 put(MediaStore.Video.Media.SIZE, expectedSize)
                 @Suppress("DEPRECATION")
                 put(MediaStore.Video.Media.DATA, finalFile.absolutePath)
-                put(MediaStore.Video.Media.DATE_ADDED, nowSec)
-                put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Video.Media.DATE_ADDED, resolvedDateAddedSec)
+                put(MediaStore.Video.Media.DATE_MODIFIED, resolvedDateModifiedSec)
                 if (request.durationMs > 0L) put(MediaStore.Video.Media.DURATION, request.durationMs)
                 if (request.width > 0) put(MediaStore.Video.Media.WIDTH, request.width)
                 if (request.height > 0) put(MediaStore.Video.Media.HEIGHT, request.height)

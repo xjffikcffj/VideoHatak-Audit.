@@ -220,13 +220,41 @@ class AuditDeferredFiveFixesTest {
     ) : SystemTrashGateway {
         val states = mutableMapOf<String, MediaStoreTrashState>()
         val externalTrashed = mutableListOf<TrashItem>()
+        var silentTrashAllowed = false
         var consentGrantedPendingMove = false
         var consentGrantedPendingRestore = false
 
         override fun requestMoveToTrash(videos: List<VideoItem>): GatewayTrashRequestOutcome {
-            return GatewayTrashRequestOutcome.NeedsConsent(
-                intentSender = intentSender,
-                consentVideos = videos
+            if (videos.isEmpty()) {
+                return GatewayTrashRequestOutcome.Failed("لا توجد مقاطع صالحة للنقل إلى سلة المحذوفات")
+            }
+            val alreadyTrashed = mutableListOf<VideoItem>()
+            val appManaged = mutableListOf<VideoItem>()
+            var missing = 0
+            for (v in videos) {
+                when (states[v.contentUri.toString()]) {
+                    MediaStoreTrashState.NOT_FOUND -> missing++
+                    MediaStoreTrashState.TRASHED -> alreadyTrashed.add(v)
+                    else -> {
+                        if (silentTrashAllowed) {
+                            states[v.contentUri.toString()] = MediaStoreTrashState.TRASHED
+                            alreadyTrashed.add(v)
+                        } else {
+                            appManaged.add(v)
+                        }
+                    }
+                }
+            }
+            if (alreadyTrashed.isEmpty() && appManaged.isEmpty()) {
+                return GatewayTrashRequestOutcome.Failed(
+                    if (missing > 0) "ملف الفيديو غير موجود على الجهاز"
+                    else "تعذر نقل الفيديو إلى سلة المحذوفات"
+                )
+            }
+            return GatewayTrashRequestOutcome.Completed(
+                trashedVideos = alreadyTrashed,
+                localOnlyVideos = appManaged,
+                failedCount = missing
             )
         }
 
@@ -243,7 +271,8 @@ class AuditDeferredFiveFixesTest {
             return when (states[item.contentUri]) {
                 MediaStoreTrashState.NOT_FOUND -> GatewayRestoreRequestOutcome.MissingOnDevice
                 MediaStoreTrashState.ACTIVE -> GatewayRestoreRequestOutcome.Restored
-                else -> GatewayRestoreRequestOutcome.NeedsConsent(intentSender)
+                MediaStoreTrashState.TRASHED -> GatewayRestoreRequestOutcome.NeedsConsent(intentSender)
+                else -> GatewayRestoreRequestOutcome.Failed("تعذر التحقق من حالة الملف")
             }
         }
 
@@ -266,7 +295,7 @@ class AuditDeferredFiveFixesTest {
     }
 
     @Test
-    fun fix2_mediaStoreTrashRequiresConsent_denialPreservesOriginalAndKeepsDbClean() = runTest(testDispatcher) {
+    fun fix2_mediaStoreTrashMovesWithoutConsentDialog_andSurvivesRefreshWhileActive() = runTest(testDispatcher) {
         val db = InMemoryTrashDbStore()
         val gateway = FakeSystemTrashGateway(createDummyIntentSender())
         val repo = TrashRepositoryImpl(dbStore = db, systemTrashGateway = gateway, ioDispatcher = testDispatcher)
@@ -282,24 +311,21 @@ class AuditDeferredFiveFixesTest {
         )
         gateway.states[video.contentUri.toString()] = MediaStoreTrashState.ACTIVE
 
-        // Step 1: Request move -> asks consent and MUST NOT write DB yet
-        val req = repo.moveVideosToTrash(listOf(video))
-        assertTrue(req is TrashMoveResult.RequiresUserConsent)
-        assertTrue(repo.trashItems.value.isEmpty())
-        assertTrue(repo.trashedUris.value.isEmpty())
-
-        // Step 2: User denies consent -> fails cleanly and keeps item out of Trash DB
-        val denied = repo.finalizeMoveToTrashAfterConsent(listOf(video), emptyList(), granted = false)
-        assertTrue(denied is TrashMoveResult.Failed)
-        assertTrue(repo.trashItems.value.isEmpty())
-        assertTrue(repo.trashedUris.value.isEmpty())
-
-        // Step 3: User grants consent and MediaStore transitions to TRASHED -> persisted in Trash DB
-        gateway.consentGrantedPendingMove = true
-        val moved = repo.finalizeMoveToTrashAfterConsent(listOf(video), emptyList(), granted = true)
-        assertTrue(moved is TrashMoveResult.Moved)
+        // Step 1: Move completes immediately without OS consent dialog
+        val moved = repo.moveVideosToTrash(listOf(video))
+        assertTrue("Expected Moved without consent dialog, got $moved", moved is TrashMoveResult.Moved)
         assertEquals(1, repo.trashItems.value.size)
         assertTrue(video.contentUri.toString() in repo.trashedUris.value)
+
+        // Step 2: Refresh MUST preserve app-managed trashed items whose OS state stays ACTIVE
+        repo.refresh()
+        assertEquals(1, repo.trashItems.value.size)
+
+        // Step 3: Restoring app-managed ACTIVE item succeeds immediately without consent dialog
+        val trashId = repo.trashItems.value.first().id
+        val restored = repo.restoreFromSystemTrash(trashId)
+        assertTrue(restored is TrashRestoreResult.Restored)
+        assertTrue(repo.trashItems.value.isEmpty())
     }
 
     @Test
@@ -333,7 +359,7 @@ class AuditDeferredFiveFixesTest {
         assertEquals(1, repo.trashItems.value.size)
         val discoveredId = repo.trashItems.value.first().id
 
-        // Restore requires consent -> denied must preserve DB row
+        // External OS-trashed item requires OS consent when silent update is forbidden -> denied preserves DB row
         val restoreReq = repo.restoreFromSystemTrash(discoveredId)
         assertTrue(restoreReq is TrashRestoreResult.RequiresUserConsent)
         assertEquals(1, repo.trashItems.value.size)
@@ -347,6 +373,17 @@ class AuditDeferredFiveFixesTest {
         val restored = repo.finalizeRestoreFromTrashAfterConsent(discoveredId, granted = true)
         assertTrue(restored is TrashRestoreResult.Restored)
         assertTrue(repo.trashItems.value.isEmpty())
+
+        // External trash item restored in system Gallery is pruned automatically on refresh
+        val externalRestoredUri = "content://media/external/video/media/303"
+        gateway.externalTrashed.add(externalItem.copy(videoId = 303L, contentUri = externalRestoredUri))
+        gateway.states[externalRestoredUri] = MediaStoreTrashState.TRASHED
+        repo.refresh()
+        assertTrue(repo.trashItems.value.any { it.contentUri == externalRestoredUri })
+        gateway.externalTrashed.removeAll { it.contentUri == externalRestoredUri }
+        gateway.states[externalRestoredUri] = MediaStoreTrashState.ACTIVE
+        repo.refresh()
+        assertTrue(repo.trashItems.value.none { it.contentUri == externalRestoredUri })
 
         // Seed stale DB record whose MediaStore state was permanently deleted externally -> refresh prunes it
         val missingUri = "content://media/external/video/media/302"

@@ -287,12 +287,12 @@ internal class AndroidVaultOriginalDeleter(
                     null,
                     null
                 )?.use { cursor ->
-                    if (!cursor.moveToFirst()) return@use false
+                    if (!cursor.moveToFirst()) return@use true
                     val col = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
-                    if (col < 0) return@use false
+                    if (col < 0) return@use true
                     (cursor.getInt(col) and DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0
-                } ?: false
-            }.getOrDefault(false)
+                } ?: true
+            }.getOrDefault(true)
 
             if (!supportsDelete) {
                 return VaultOriginalDeleter.SingleDeleteAttempt.Failed(
@@ -343,14 +343,25 @@ internal class AndroidVaultOriginalDeleter(
             if (perm != null && !PermissionHelper.hasLegacyWritePermission(context)) {
                 return VaultOriginalDeleter.SingleDeleteAttempt.NeedsLegacyWritePermission(perm)
             }
+            if (ref.originalFilePath.isNotBlank()) {
+                val diskFile = File(ref.originalFilePath)
+                if (diskFile.exists()) {
+                    runCatching { diskFile.delete() }
+                }
+            }
         }
 
         try {
             val deletedRows = context.contentResolver.delete(targetUri, null, null)
-            if (deletedRows > 0 && ref.originalFilePath.isNotBlank()) {
+            if ((deletedRows > 0 || sdkInt < Build.VERSION_CODES.Q) && ref.originalFilePath.isNotBlank()) {
                 val diskFile = File(ref.originalFilePath)
                 if (diskFile.exists()) {
                     runCatching { diskFile.delete() }
+                }
+                if (sdkInt < Build.VERSION_CODES.Q) {
+                    runCatching {
+                        MediaScannerConnection.scanFile(context, arrayOf(diskFile.absolutePath), null, null)
+                    }
                 }
             }
             if (!isOriginalStillPresent(ref)) {
@@ -443,11 +454,13 @@ interface VaultRepository {
         originalSizeBytes: Long? = null,
         originalDateModifiedSec: Long? = null,
         originalMediaStoreId: Long? = null,
-        originalFilePath: String? = null
+        originalFilePath: String? = null,
+        originalDateAddedSec: Long? = null,
+        originalTitle: String? = null
     ): VaultImportOutcome {
         return importVideoDetailed(
             sourceUri = sourceUri,
-            displayName = displayName ?: originalFileName,
+            displayName = displayName ?: originalTitle ?: originalFileName,
             onProgress = onProgress,
             isCancelled = isCancelled
         )
@@ -985,6 +998,8 @@ class VaultRepositoryImpl internal constructor(
                 }
                 if (originalRef.originalFilePath.isNotBlank()) put("originalFilePath", originalRef.originalFilePath)
                 if (originalRef.originalDateModifiedSec > 0L) put("originalDateModifiedSec", originalRef.originalDateModifiedSec)
+                if (originalRef.originalDateAddedSec > 0L) put("originalDateAddedSec", originalRef.originalDateAddedSec)
+                if (originalRef.originalTitle.isNotBlank()) put("originalTitle", originalRef.originalTitle)
                 put("storageType", originalRef.storageType.storageValue)
                 if (originalRef.uriPermissionFlags != 0) put("uriPermissionFlags", originalRef.uriPermissionFlags)
             }
@@ -1135,7 +1150,10 @@ class VaultRepositoryImpl internal constructor(
                     VaultOriginalStorageType.fromStorageValue(json.optString("storageType"))
                 },
                 uriPermissionFlags = row.uriPermissionFlags.takeIf { it != 0 }
-                    ?: json.optInt("uriPermissionFlags", 0)
+                    ?: json.optInt("uriPermissionFlags", 0),
+                originalDateAddedSec = row.originalDateAddedSec.takeIf { it > 0L }
+                    ?: json.optLong("originalDateAddedSec", 0L),
+                originalTitle = row.originalTitle.ifBlank { json.optString("originalTitle") }
             )
         } catch (_: Exception) {
             null
@@ -1168,6 +1186,8 @@ class VaultRepositoryImpl internal constructor(
         explicitOriginalDateModifiedSec = null,
         explicitOriginalMediaStoreId = null,
         explicitOriginalFilePath = null,
+        explicitOriginalDateAddedSec = null,
+        explicitOriginalTitle = null,
         onProgress = onProgress,
         isCancelled = isCancelled
     )
@@ -1182,7 +1202,9 @@ class VaultRepositoryImpl internal constructor(
         originalSizeBytes: Long?,
         originalDateModifiedSec: Long?,
         originalMediaStoreId: Long?,
-        originalFilePath: String?
+        originalFilePath: String?,
+        originalDateAddedSec: Long?,
+        originalTitle: String?
     ): VaultImportOutcome = importVideoDetailedInternal(
         sourceUri = sourceUri,
         displayName = displayName,
@@ -1192,6 +1214,8 @@ class VaultRepositoryImpl internal constructor(
         explicitOriginalDateModifiedSec = originalDateModifiedSec,
         explicitOriginalMediaStoreId = originalMediaStoreId,
         explicitOriginalFilePath = originalFilePath,
+        explicitOriginalDateAddedSec = originalDateAddedSec,
+        explicitOriginalTitle = originalTitle,
         onProgress = onProgress,
         isCancelled = isCancelled
     )
@@ -1202,6 +1226,11 @@ class VaultRepositoryImpl internal constructor(
         val filePath: String? = null,
         val sizeBytes: Long = 0L,
         val dateModifiedSec: Long = 0L,
+        val dateAddedSec: Long = 0L,
+        val title: String? = null,
+        val durationMs: Long = 0L,
+        val width: Int = 0,
+        val height: Int = 0,
         val mediaStoreId: Long? = null,
         val mimeType: String? = null,
         val volumeName: String? = null
@@ -1263,18 +1292,26 @@ class VaultRepositoryImpl internal constructor(
 
     private fun tryTakePersistableReadPermission(uri: Uri): Int {
         if (!uri.scheme.equals("content", ignoreCase = true)) return 0
-        runCatching {
+        val grantedRw = runCatching {
             context.contentResolver.takePersistableUriPermission(
                 uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
+        }.isSuccess
+        if (!grantedRw) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
         }
         val persisted = runCatching { context.contentResolver.persistedUriPermissions }.getOrDefault(emptyList())
-        return if (persisted.any { it.uri == uri && it.isReadPermission }) {
-            Intent.FLAG_GRANT_READ_URI_PERMISSION
-        } else {
-            0
-        }
+        val entry = persisted.firstOrNull { it.uri == uri } ?: return 0
+        var flags = 0
+        if (entry.isReadPermission) flags = flags or Intent.FLAG_GRANT_READ_URI_PERMISSION
+        if (entry.isWritePermission) flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        return flags
     }
 
     private suspend fun importVideoDetailedInternal(
@@ -1286,6 +1323,8 @@ class VaultRepositoryImpl internal constructor(
         explicitOriginalDateModifiedSec: Long?,
         explicitOriginalMediaStoreId: Long?,
         explicitOriginalFilePath: String?,
+        explicitOriginalDateAddedSec: Long?,
+        explicitOriginalTitle: String?,
         onProgress: (Float) -> Unit,
         isCancelled: () -> Boolean
     ): VaultImportOutcome = withContext(ioDispatcher) {
@@ -1308,7 +1347,12 @@ class VaultRepositoryImpl internal constructor(
                 ?: queryFileName(sourceUri)?.trim()?.takeIf { it.isNotBlank() }
                 ?: displayName?.trim()?.takeIf { it.isNotBlank() }
                 ?: "$uniqueName.mp4"
+            val resolvedOriginalTitle = explicitOriginalTitle?.trim()?.takeIf { it.isNotBlank() }
+                ?: queriedMeta.title?.trim()?.takeIf { it.isNotBlank() }
+                ?: displayName?.trim()?.takeIf { it.isNotBlank() }
+                ?: resolvedOriginalFileName.substringBeforeLast('.').ifBlank { resolvedOriginalFileName }
             val resolvedName = displayName?.trim()?.takeIf { it.isNotBlank() }
+                ?: resolvedOriginalTitle.takeIf { it.isNotBlank() }
                 ?: resolvedOriginalFileName
             val resolvedOriginalRelativePath = explicitOriginalRelativePath?.trim()?.takeIf { it.isNotBlank() }
                 ?: queriedMeta.relativePath
@@ -1325,6 +1369,9 @@ class VaultRepositoryImpl internal constructor(
                 } else null
             val resolvedDateModifiedSec = explicitOriginalDateModifiedSec?.takeIf { it > 0L }
                 ?: queriedMeta.dateModifiedSec
+            val resolvedDateAddedSec = explicitOriginalDateAddedSec?.takeIf { it > 0L }
+                ?: queriedMeta.dateAddedSec.takeIf { it > 0L }
+                ?: resolvedDateModifiedSec
 
             val estimatedSize = explicitOriginalSizeBytes?.takeIf { it > 0L }
                 ?: queriedMeta.sizeBytes.takeIf { it > 0L }
@@ -1358,7 +1405,12 @@ class VaultRepositoryImpl internal constructor(
                 return@withContext VaultImportOutcome.Failed(errMsg)
             }
 
-            val metadata = probeVideoMetadata(sourceUri, queriedMeta.mimeType)
+            val probed = probeVideoMetadata(sourceUri, queriedMeta.mimeType)
+            val metadata = probed.copy(
+                durationMs = probed.durationMs.takeIf { it > 0L } ?: queriedMeta.durationMs,
+                width = probed.width.takeIf { it > 0 } ?: queriedMeta.width,
+                height = probed.height.takeIf { it > 0 } ?: queriedMeta.height
+            )
 
             val existingBeforeEncrypt = repoMutex.withLock {
                 findExistingVaultMatchByContent(sourceContentSha256, estimatedSize)
@@ -1426,7 +1478,9 @@ class VaultRepositoryImpl internal constructor(
                 originalDateModifiedSec = resolvedDateModifiedSec,
                 originalSha256 = sourceContentSha256,
                 storageType = storageType,
-                uriPermissionFlags = uriPermFlags
+                uriPermissionFlags = uriPermFlags,
+                originalDateAddedSec = resolvedDateAddedSec,
+                originalTitle = resolvedOriginalTitle
             )
 
             val encryptedMeta = encodeMetadata(
@@ -1492,7 +1546,9 @@ class VaultRepositoryImpl internal constructor(
                     vaultState = VaultEntryState.ENCRYPTED_VERIFIED,
                     isHiddenInLibrary = false,
                     stateUpdatedAtMs = nowMs,
-                    lastError = null
+                    lastError = null,
+                    originalDateAddedSec = resolvedDateAddedSec,
+                    originalTitle = resolvedOriginalTitle
                 )
 
                 val newId = try {
@@ -1692,6 +1748,12 @@ class VaultRepositoryImpl internal constructor(
         val dateMod = row.originalDateModifiedSec.takeIf { it > 0L }
             ?: metaJson?.optLong("originalDateModifiedSec", 0L)
             ?: 0L
+        val dateAdded = row.originalDateAddedSec.takeIf { it > 0L }
+            ?: metaJson?.optLong("originalDateAddedSec", 0L)
+            ?: 0L
+        val origTitle = row.originalTitle.ifBlank {
+            metaJson?.optString("originalTitle").orEmpty()
+        }
         val sha = row.originalSha256.ifBlank { metaJson?.optString("contentSha256").orEmpty() }
         val st = if (row.storageType != VaultOriginalStorageType.UNKNOWN) {
             row.storageType
@@ -1712,7 +1774,9 @@ class VaultRepositoryImpl internal constructor(
             originalDateModifiedSec = dateMod,
             originalSha256 = sha,
             storageType = st,
-            uriPermissionFlags = flags
+            uriPermissionFlags = flags,
+            originalDateAddedSec = dateAdded,
+            originalTitle = origTitle
         )
     }
 
@@ -2295,12 +2359,19 @@ class VaultRepositoryImpl internal constructor(
                 }
             }
 
+            val combinedSender = if (awaitingConsentRefs.isNotEmpty()) {
+                resolvedOriginalDeleter.createBatchDeleteIntentSender(awaitingConsentRefs)
+                    ?: fallbackConsentSender
+            } else {
+                null
+            }
+
             refreshLocked()
             VaultBatchOriginalDeleteOutcome(
                 deletedVerifiedIds = deletedIds,
                 alreadyProtectedIds = alreadyProtectedIds,
                 awaitingConsentIds = awaitingConsentRefs.map { it.first },
-                consentIntentSender = fallbackConsentSender,
+                consentIntentSender = combinedSender,
                 failedReasons = failedReasons
             )
         }
@@ -2394,9 +2465,23 @@ class VaultRepositoryImpl internal constructor(
                             expectedSizeBytes = expectedSize
                         )
 
+                        val fallbackCreatedSec = (rawRow.createdAtEpochMs / 1000L).takeIf { it > 0L } ?: 0L
+                        val restoredDateModifiedSec = ref.originalDateModifiedSec.takeIf { it > 0L }
+                            ?: ref.originalDateAddedSec.takeIf { it > 0L }
+                            ?: fallbackCreatedSec
+                        val restoredDateAddedSec = ref.originalDateAddedSec.takeIf { it > 0L }
+                            ?: restoredDateModifiedSec
+                        val restoredTitle = if (ref.originalTitle.isNotBlank() &&
+                            (decodedVideo.displayName == ref.originalFileName || decodedVideo.displayName == MASKED_DISPLAY_NAME)
+                        ) {
+                            ref.originalTitle
+                        } else {
+                            decodedVideo.displayName.ifBlank { ref.originalTitle }
+                        }
+
                         val exportRequest = PublicExportRequest(
                             decryptedTempFile = tempDecryptedFile,
-                            title = decodedVideo.displayName,
+                            title = restoredTitle,
                             displayName = ref.originalFileName.ifBlank { decodedVideo.displayName },
                             mimeType = decodedVideo.mimeType.ifBlank { ref.originalMimeType },
                             relativePath = ref.originalRelativePath.takeIf { it.isNotBlank() },
@@ -2404,7 +2489,9 @@ class VaultRepositoryImpl internal constructor(
                             expectedSha256 = expectedSha ?: decResult.contentSha256,
                             durationMs = decodedVideo.durationMs,
                             width = decodedVideo.width,
-                            height = decodedVideo.height
+                            height = decodedVideo.height,
+                            originalDateAddedSec = restoredDateAddedSec,
+                            originalDateModifiedSec = restoredDateModifiedSec
                         )
 
                         when (val exportOutcome = resolvedPublicMediaExporter.exportVideo(exportRequest)) {
@@ -2835,17 +2922,24 @@ class VaultRepositoryImpl internal constructor(
                 relativePath = relPath,
                 filePath = path,
                 sizeBytes = size,
-                dateModifiedSec = modSec
+                dateModifiedSec = modSec,
+                dateAddedSec = modSec,
+                title = file?.nameWithoutExtension?.takeIf { it.isNotBlank() }
             )
         }
         return try {
             val cols = buildList {
                 add(MediaStore.Video.Media._ID)
                 add(MediaStore.Video.Media.DISPLAY_NAME)
+                add(MediaStore.Video.Media.TITLE)
                 add(OpenableColumns.DISPLAY_NAME)
                 add(OpenableColumns.SIZE)
                 add(MediaStore.Video.Media.SIZE)
+                add(MediaStore.Video.Media.DATE_ADDED)
                 add(MediaStore.Video.Media.DATE_MODIFIED)
+                add(MediaStore.Video.Media.DURATION)
+                add(MediaStore.Video.Media.WIDTH)
+                add(MediaStore.Video.Media.HEIGHT)
                 add(MediaStore.Video.Media.MIME_TYPE)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     add(MediaStore.Video.Media.RELATIVE_PATH)
@@ -2868,13 +2962,28 @@ class VaultRepositoryImpl internal constructor(
                     ?: cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val name = if (nameCol >= 0) cursor.getString(nameCol)?.takeIf { it.isNotBlank() } else null
 
+                val titleCol = cursor.getColumnIndex(MediaStore.Video.Media.TITLE)
+                val title = if (titleCol >= 0) cursor.getString(titleCol)?.takeIf { it.isNotBlank() } else null
+
                 val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
                     .takeIf { it >= 0 }
                     ?: cursor.getColumnIndex(OpenableColumns.SIZE)
                 val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
 
+                val addedCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
+                val dateAddedSec = if (addedCol >= 0 && !cursor.isNull(addedCol)) cursor.getLong(addedCol) else 0L
+
                 val modCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
                 val dateModSec = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else 0L
+
+                val durCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+                val durationMs = if (durCol >= 0 && !cursor.isNull(durCol)) cursor.getLong(durCol) else 0L
+
+                val widthCol = cursor.getColumnIndex(MediaStore.Video.Media.WIDTH)
+                val width = if (widthCol >= 0 && !cursor.isNull(widthCol)) cursor.getInt(widthCol) else 0
+
+                val heightCol = cursor.getColumnIndex(MediaStore.Video.Media.HEIGHT)
+                val height = if (heightCol >= 0 && !cursor.isNull(heightCol)) cursor.getInt(heightCol) else 0
 
                 val mimeCol = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
                 val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } else null
@@ -2900,6 +3009,11 @@ class VaultRepositoryImpl internal constructor(
                     filePath = dataPath,
                     sizeBytes = sizeBytes,
                     dateModifiedSec = dateModSec,
+                    dateAddedSec = dateAddedSec,
+                    title = title,
+                    durationMs = durationMs,
+                    width = width,
+                    height = height,
                     mediaStoreId = queriedId,
                     mimeType = mimeType,
                     volumeName = volName

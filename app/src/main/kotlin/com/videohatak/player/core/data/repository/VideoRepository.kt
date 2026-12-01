@@ -68,6 +68,12 @@ sealed interface PendingVideoFileOp {
         val failedCount: Int = 0
     ) : PendingVideoFileOp
     data class DeletePermanent(val video: VideoItem, val trashItemId: Long? = null) : PendingVideoFileOp
+    data class BatchDeletePermanent(
+        val items: List<Pair<VideoItem, Long?>>,
+        val deletedTrashIds: List<Long> = emptyList(),
+        val deletedCount: Int = 0,
+        val failedCount: Int = 0
+    ) : PendingVideoFileOp
     data class MoveToTrash(
         val consentVideos: List<VideoItem>,
         val unsupportedLocalOnlyVideos: List<VideoItem> = emptyList()
@@ -131,6 +137,124 @@ interface VideoRepository {
             MediaExistenceResult.Missing -> VideoFileOperationResult.Success
             MediaExistenceResult.Exists -> deleteVideoPermanently(video, trashItemId)
             is MediaExistenceResult.Unverifiable -> VideoFileOperationResult.Error(existence.reason)
+        }
+    }
+
+    suspend fun deleteVideosPermanently(
+        items: List<Pair<VideoItem, Long?>>
+    ): VideoFileOperationResult {
+        if (items.isEmpty()) return VideoFileOperationResult.Success
+        if (items.size == 1) {
+            val (video, trashId) = items.first()
+            return deleteVideoPermanently(video, trashId)
+        }
+        var succeeded = 0
+        var failed = 0
+        for ((index, pair) in items.withIndex()) {
+            val (video, trashId) = pair
+            when (val res = deleteVideoPermanently(video, trashId)) {
+                is VideoFileOperationResult.Success -> succeeded++
+                is VideoFileOperationResult.PartialSuccess -> {
+                    succeeded += res.succeededCount
+                    failed += res.failedCount
+                }
+                is VideoFileOperationResult.RequiresPermission -> {
+                    return VideoFileOperationResult.RequiresPermission(
+                        intentSender = res.intentSender,
+                        pendingOp = PendingVideoFileOp.BatchDeletePermanent(
+                            items = items.drop(index),
+                            deletedCount = succeeded,
+                            failedCount = failed
+                        )
+                    )
+                }
+                is VideoFileOperationResult.RequiresLegacyWritePermission -> {
+                    return VideoFileOperationResult.RequiresLegacyWritePermission(
+                        permission = res.permission,
+                        pendingOp = PendingVideoFileOp.BatchDeletePermanent(
+                            items = items.drop(index),
+                            deletedCount = succeeded,
+                            failedCount = failed
+                        )
+                    )
+                }
+                is VideoFileOperationResult.Error -> failed++
+            }
+        }
+        return when {
+            failed == 0 -> VideoFileOperationResult.Success
+            succeeded > 0 -> VideoFileOperationResult.PartialSuccess(
+                succeededCount = succeeded,
+                failedCount = failed,
+                message = "تم حذف $succeeded فيديو من السلة، وتعذر إكمال $failed عنصر"
+            )
+            else -> VideoFileOperationResult.Error("تعذر حذف الفيديوهات المحددة نهائيًا")
+        }
+    }
+
+    suspend fun completeBatchPermanentDeleteAfterPermission(
+        op: PendingVideoFileOp.BatchDeletePermanent
+    ): VideoFileOperationResult {
+        val remaining = op.items
+        if (remaining.isEmpty()) {
+            return if (op.failedCount <= 0) VideoFileOperationResult.Success
+            else VideoFileOperationResult.PartialSuccess(
+                succeededCount = op.deletedCount,
+                failedCount = op.failedCount,
+                message = "تم حذف ${op.deletedCount} فيديو من السلة، وتعذر إكمال ${op.failedCount} عنصر"
+            )
+        }
+        var succeeded = op.deletedCount
+        var failed = op.failedCount
+        val (firstVideo, firstTrashId) = remaining.first()
+        when (completePermanentDeleteAfterPermission(firstVideo, firstTrashId)) {
+            is VideoFileOperationResult.Success -> succeeded++
+            is VideoFileOperationResult.PartialSuccess -> failed++
+            is VideoFileOperationResult.RequiresPermission,
+            is VideoFileOperationResult.RequiresLegacyWritePermission,
+            is VideoFileOperationResult.Error -> failed++
+        }
+        val tail = remaining.drop(1)
+        if (tail.isNotEmpty()) {
+            for ((index, pair) in tail.withIndex()) {
+                when (val res = deleteVideoPermanently(pair.first, pair.second)) {
+                    is VideoFileOperationResult.Success -> succeeded++
+                    is VideoFileOperationResult.PartialSuccess -> {
+                        succeeded += res.succeededCount
+                        failed += res.failedCount
+                    }
+                    is VideoFileOperationResult.RequiresPermission -> {
+                        return VideoFileOperationResult.RequiresPermission(
+                            intentSender = res.intentSender,
+                            pendingOp = PendingVideoFileOp.BatchDeletePermanent(
+                                items = tail.drop(index),
+                                deletedCount = succeeded,
+                                failedCount = failed
+                            )
+                        )
+                    }
+                    is VideoFileOperationResult.RequiresLegacyWritePermission -> {
+                        return VideoFileOperationResult.RequiresLegacyWritePermission(
+                            permission = res.permission,
+                            pendingOp = PendingVideoFileOp.BatchDeletePermanent(
+                                items = tail.drop(index),
+                                deletedCount = succeeded,
+                                failedCount = failed
+                            )
+                        )
+                    }
+                    is VideoFileOperationResult.Error -> failed++
+                }
+            }
+        }
+        return when {
+            failed <= 0 -> VideoFileOperationResult.Success
+            succeeded > 0 -> VideoFileOperationResult.PartialSuccess(
+                succeededCount = succeeded,
+                failedCount = failed,
+                message = "تم حذف $succeeded فيديو من السلة، وتعذر إكمال $failed عنصر"
+            )
+            else -> VideoFileOperationResult.Error("تعذر حذف الفيديوهات المحددة نهائيًا")
         }
     }
 
@@ -486,6 +610,16 @@ class LocalVideoRepositoryImpl(
     }
 
     override suspend fun checkMediaExistence(video: VideoItem): MediaExistenceResult = withContext(ioDispatcher) {
+        if (video.contentUri.scheme.equals(ContentResolver.SCHEME_FILE, ignoreCase = true)) {
+            val filePath = video.contentUri.path?.takeIf { it.isNotBlank() } ?: video.path
+            val file = filePath.takeIf { it.isNotBlank() }?.let { File(it) }
+            return@withContext if (file != null && file.exists()) {
+                MediaExistenceResult.Exists
+            } else {
+                MediaExistenceResult.Missing
+            }
+        }
+
         if (!PermissionHelper.hasAnyAccess(PermissionHelper.checkPermissionStatus(context))) {
             return@withContext MediaExistenceResult.Unverifiable("لا توجد صلاحية وصول للوسائط للتحقق من وجود الملف")
         }
@@ -541,6 +675,16 @@ class LocalVideoRepositoryImpl(
         trashItemId: Long?
     ): VideoFileOperationResult = withContext(ioDispatcher) {
         try {
+            if (video.contentUri.scheme.equals(ContentResolver.SCHEME_FILE, ignoreCase = true) ||
+                DocumentsContract.isDocumentUri(context, video.contentUri)
+            ) {
+                return@withContext when (tryDirectDeleteUri(video.contentUri)) {
+                    is UriDeleteAttempt.Deleted -> VideoFileOperationResult.Success
+                    is UriDeleteAttempt.NeedsConsent,
+                    is UriDeleteAttempt.Failed -> VideoFileOperationResult.Error("تعذر حذف الملف من وحدة التخزين")
+                }
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val deleted = try {
                     contentResolver.delete(video.contentUri, null, null)
@@ -583,7 +727,7 @@ class LocalVideoRepositoryImpl(
                 }
             }
         } catch (e: SecurityException) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isMediaStoreUri(video.contentUri)) {
                 val pi = MediaStore.createDeleteRequest(contentResolver, listOf(video.contentUri))
                 VideoFileOperationResult.RequiresPermission(
                     pi.intentSender,
@@ -628,6 +772,169 @@ class LocalVideoRepositoryImpl(
             } else {
                 VideoFileOperationResult.Error(e.localizedMessage ?: "تعذر حذف الملف بعد منح الإذن")
             }
+        }
+    }
+
+    override suspend fun deleteVideosPermanently(
+        items: List<Pair<VideoItem, Long?>>
+    ): VideoFileOperationResult = withContext(ioDispatcher) {
+        if (items.isEmpty()) return@withContext VideoFileOperationResult.Success
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val legacyPerm = PermissionHelper.getLegacyWritePermission()
+            if (legacyPerm != null && !PermissionHelper.hasLegacyWritePermission(context)) {
+                return@withContext VideoFileOperationResult.RequiresLegacyWritePermission(
+                    permission = legacyPerm,
+                    pendingOp = PendingVideoFileOp.BatchDeletePermanent(items = items)
+                )
+            }
+        }
+
+        val pendingConsentItems = mutableListOf<Pair<VideoItem, Long?>>()
+        val deletedTrashIds = mutableListOf<Long>()
+        var deletedCount = 0
+        var failedCount = 0
+        var recoverableIntentSender: IntentSender? = null
+
+        for ((video, trashId) in items) {
+            when (val res = tryDirectDeleteUri(video.contentUri)) {
+                is UriDeleteAttempt.Deleted -> {
+                    deletedCount++
+                    if (trashId != null) deletedTrashIds.add(trashId)
+                }
+                is UriDeleteAttempt.NeedsConsent -> {
+                    pendingConsentItems.add(video to trashId)
+                    if (recoverableIntentSender == null && res.intentSender != null) {
+                        recoverableIntentSender = res.intentSender
+                    }
+                }
+                is UriDeleteAttempt.Failed -> {
+                    if (!isUriStillPresent(video.contentUri)) {
+                        deletedCount++
+                        if (trashId != null) deletedTrashIds.add(trashId)
+                    } else {
+                        failedCount++
+                    }
+                }
+            }
+        }
+
+        if (pendingConsentItems.isEmpty()) {
+            return@withContext formatBatchPermanentDeleteOutcome(
+                deletedCount = deletedCount,
+                failedCount = failedCount
+            )
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val mediaItems = pendingConsentItems.filter { isMediaStoreUri(it.first.contentUri) }
+            val nonMediaFailures = pendingConsentItems.size - mediaItems.size
+            if (mediaItems.isNotEmpty()) {
+                val op = PendingVideoFileOp.BatchDeletePermanent(
+                    items = mediaItems,
+                    deletedTrashIds = deletedTrashIds,
+                    deletedCount = deletedCount,
+                    failedCount = failedCount + nonMediaFailures
+                )
+                return@withContext try {
+                    val pi = MediaStore.createDeleteRequest(
+                        contentResolver,
+                        mediaItems.map { it.first.contentUri }
+                    )
+                    VideoFileOperationResult.RequiresPermission(pi.intentSender, op)
+                } catch (e: Exception) {
+                    formatBatchPermanentDeleteOutcome(
+                        deletedCount = deletedCount,
+                        failedCount = failedCount + pendingConsentItems.size,
+                        fallbackErrorMessage = e.localizedMessage
+                            ?: "تعذر طلب إذن الحذف النهائي لعناصر سلة المحذوفات"
+                    )
+                }
+            }
+        }
+
+        if (recoverableIntentSender != null) {
+            val op = PendingVideoFileOp.BatchDeletePermanent(
+                items = pendingConsentItems,
+                deletedTrashIds = deletedTrashIds,
+                deletedCount = deletedCount,
+                failedCount = failedCount
+            )
+            return@withContext VideoFileOperationResult.RequiresPermission(recoverableIntentSender, op)
+        }
+
+        formatBatchPermanentDeleteOutcome(
+            deletedCount = deletedCount,
+            failedCount = failedCount + pendingConsentItems.size,
+            fallbackErrorMessage = "تعذر حذف العناصر المتبقية من سلة المحذوفات"
+        )
+    }
+
+    override suspend fun completeBatchPermanentDeleteAfterPermission(
+        op: PendingVideoFileOp.BatchDeletePermanent
+    ): VideoFileOperationResult = withContext(ioDispatcher) {
+        val stillPending = mutableListOf<Pair<VideoItem, Long?>>()
+        val newlyDeletedIds = op.deletedTrashIds.toMutableList()
+        var postDeleted = 0
+        var postFailed = 0
+        var nextIntentSender: IntentSender? = null
+
+        for ((video, trashId) in op.items) {
+            if (!isUriStillPresent(video.contentUri)) {
+                postDeleted++
+                if (trashId != null) newlyDeletedIds.add(trashId)
+                continue
+            }
+            when (val res = tryDirectDeleteUri(video.contentUri)) {
+                is UriDeleteAttempt.Deleted -> {
+                    postDeleted++
+                    if (trashId != null) newlyDeletedIds.add(trashId)
+                }
+                is UriDeleteAttempt.NeedsConsent -> {
+                    if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && res.intentSender != null) {
+                        stillPending.add(video to trashId)
+                        if (nextIntentSender == null) {
+                            nextIntentSender = res.intentSender
+                        }
+                    } else {
+                        postFailed++
+                    }
+                }
+                is UriDeleteAttempt.Failed -> postFailed++
+            }
+        }
+
+        if (stillPending.isNotEmpty() && nextIntentSender != null) {
+            val nextOp = PendingVideoFileOp.BatchDeletePermanent(
+                items = stillPending,
+                deletedTrashIds = newlyDeletedIds.distinct(),
+                deletedCount = op.deletedCount + postDeleted,
+                failedCount = op.failedCount + postFailed
+            )
+            return@withContext VideoFileOperationResult.RequiresPermission(nextIntentSender, nextOp)
+        }
+
+        formatBatchPermanentDeleteOutcome(
+            deletedCount = op.deletedCount + postDeleted,
+            failedCount = op.failedCount + postFailed
+        )
+    }
+
+    private fun formatBatchPermanentDeleteOutcome(
+        deletedCount: Int,
+        failedCount: Int,
+        fallbackErrorMessage: String? = null
+    ): VideoFileOperationResult {
+        return when {
+            failedCount <= 0 -> VideoFileOperationResult.Success
+            deletedCount > 0 -> VideoFileOperationResult.PartialSuccess(
+                succeededCount = deletedCount,
+                failedCount = failedCount,
+                message = "تم حذف $deletedCount فيديو من السلة، وتعذر إكمال $failedCount عنصر"
+            )
+            else -> VideoFileOperationResult.Error(
+                fallbackErrorMessage ?: "تعذر إفراغ العناصر المتبقية في سلة المحذوفات ($failedCount عنصر)"
+            )
         }
     }
 

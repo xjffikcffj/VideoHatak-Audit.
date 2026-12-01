@@ -71,6 +71,7 @@ class LibraryViewModel(
 
     private var pendingFileOp: PendingVideoFileOp? = null
     private var pendingBulkTrashItems: MutableList<TrashItem> = mutableListOf()
+    private var pendingBatchDeleteItems: List<TrashItem> = emptyList()
     private var pendingBulkDeletedCount: Int = 0
     private var pendingBulkFailedCount: Int = 0
 
@@ -675,6 +676,7 @@ class LibraryViewModel(
     fun deleteTrashItemPermanently(trashItem: TrashItem) {
         viewModelScope.launch {
             pendingBulkTrashItems.clear()
+            pendingBatchDeleteItems = emptyList()
             pendingBulkDeletedCount = 0
             pendingBulkFailedCount = 0
             val label = trashItem.title.ifBlank { trashItem.displayName }
@@ -727,80 +729,152 @@ class LibraryViewModel(
 
     fun emptyTrashBin() {
         viewModelScope.launch {
+            pendingBulkTrashItems.clear()
             val items = trashItems.value
-            pendingBulkTrashItems = items.toMutableList()
-            pendingBulkDeletedCount = 0
-            pendingBulkFailedCount = 0
-            processNextBulkDeleteItem()
+            if (items.isEmpty()) {
+                pendingBatchDeleteItems = emptyList()
+                pendingBulkDeletedCount = 0
+                pendingBulkFailedCount = 0
+                _events.tryEmit(LibraryUiEvent.ShowMessage("سلة المحذوفات فارغة"))
+                return@launch
+            }
+
+            val deletableItems = mutableListOf<TrashItem>()
+            var preDeletedCount = 0
+            var preFailedCount = 0
+
+            for (item in items) {
+                val label = item.title.ifBlank { item.displayName }
+                when (val existence = videoRepository.checkMediaExistence(item.toVideoItem())) {
+                    is MediaExistenceResult.Unverifiable -> {
+                        _trashExistenceMap.value = _trashExistenceMap.value + (item.id to existence)
+                        preFailedCount++
+                        _events.tryEmit(LibraryUiEvent.ShowMessage("تم تجاوز \"$label\": ${existence.reason}"))
+                    }
+                    MediaExistenceResult.Missing -> {
+                        _trashExistenceMap.value = _trashExistenceMap.value + (item.id to MediaExistenceResult.Missing)
+                        val removed = trashRepository?.removeRecord(item.id) == true
+                        if (removed) {
+                            _trashExistenceMap.value = _trashExistenceMap.value - item.id
+                            preDeletedCount++
+                        } else {
+                            preFailedCount++
+                            val err = trashRepository?.trashError?.value
+                                ?: "الملف مفقود، وتعذر إزالة سجل \"$label\" من سلة المحذوفات"
+                            _events.tryEmit(LibraryUiEvent.ShowMessage(err))
+                        }
+                    }
+                    MediaExistenceResult.Exists -> {
+                        deletableItems.add(item)
+                    }
+                }
+            }
+
+            if (deletableItems.isEmpty()) {
+                pendingBatchDeleteItems = emptyList()
+                pendingBulkDeletedCount = 0
+                pendingBulkFailedCount = 0
+                loadVideos()
+                emitEmptyTrashSummary(preDeletedCount, preFailedCount)
+                return@launch
+            }
+
+            pendingBatchDeleteItems = deletableItems
+            pendingBulkDeletedCount = preDeletedCount
+            pendingBulkFailedCount = preFailedCount
+
+            val res = videoRepository.deleteVideosPermanently(
+                deletableItems.map { it.toVideoItem() to it.id }
+            )
+            handleBatchPermanentDeleteResult(res)
         }
     }
 
-    private suspend fun processNextBulkDeleteItem() {
-        while (pendingBulkTrashItems.isNotEmpty()) {
-            val item = pendingBulkTrashItems.removeAt(0)
-            val label = item.title.ifBlank { item.displayName }
-            when (val existence = videoRepository.checkMediaExistence(item.toVideoItem())) {
-                is MediaExistenceResult.Unverifiable -> {
-                    _trashExistenceMap.value = _trashExistenceMap.value + (item.id to existence)
-                    pendingBulkFailedCount++
-                    _events.tryEmit(LibraryUiEvent.ShowMessage("تم تجاوز \"$label\": ${existence.reason}"))
-                    continue
+    private suspend fun handleBatchPermanentDeleteResult(result: VideoFileOperationResult) {
+        when (result) {
+            is VideoFileOperationResult.RequiresPermission -> {
+                val nextOp = result.pendingOp
+                if (nextOp is PendingVideoFileOp.BatchDeletePermanent && nextOp.deletedTrashIds.isNotEmpty()) {
+                    val removedIds = pruneTrashRecordsById(nextOp.deletedTrashIds)
+                    pendingBatchDeleteItems = pendingBatchDeleteItems.filterNot { it.id in removedIds }
+                    pendingBulkDeletedCount += removedIds.size
+                    pendingBulkFailedCount += (nextOp.deletedTrashIds.size - removedIds.size).coerceAtLeast(0)
                 }
-                MediaExistenceResult.Missing -> {
-                    _trashExistenceMap.value = _trashExistenceMap.value + (item.id to MediaExistenceResult.Missing)
-                    val removed = trashRepository?.removeRecord(item.id) == true
-                    if (removed) {
-                        _trashExistenceMap.value = _trashExistenceMap.value - item.id
-                        pendingBulkDeletedCount++
-                    } else {
-                        pendingBulkFailedCount++
-                        val err = trashRepository?.trashError?.value
-                            ?: "الملف مفقود، وتعذر إزالة سجل \"$label\" من سلة المحذوفات"
-                        _events.tryEmit(LibraryUiEvent.ShowMessage(err))
-                    }
-                    continue
-                }
-                MediaExistenceResult.Exists -> Unit
+                pendingFileOp = nextOp
+                _events.tryEmit(LibraryUiEvent.LaunchWritePermission(result.intentSender))
             }
-            val res = videoRepository.deleteVideoPermanently(item.toVideoItem(), item.id)
-            when (res) {
-                is VideoFileOperationResult.Success -> {
+            is VideoFileOperationResult.RequiresLegacyWritePermission -> {
+                pendingFileOp = result.pendingOp
+                _events.tryEmit(LibraryUiEvent.RequestLegacyWritePermission(result.permission))
+            }
+            is VideoFileOperationResult.Success -> {
+                val targetItems = pendingBatchDeleteItems
+                var removedCount = 0
+                var dbFailCount = 0
+                for (item in targetItems) {
                     val removed = trashRepository?.removeRecord(item.id) == true
                     if (removed) {
                         _trashExistenceMap.value = _trashExistenceMap.value - item.id
-                        pendingBulkDeletedCount++
+                        removedCount++
                     } else {
-                        pendingBulkFailedCount++
-                        val err = trashRepository?.trashError?.value
-                            ?: "تم حذف \"$label\"، لكن تعذر إزالة سجله من سلة المحذوفات"
-                        _events.tryEmit(LibraryUiEvent.ShowMessage(err))
+                        dbFailCount++
                     }
                 }
-                is VideoFileOperationResult.PartialSuccess -> {
-                    pendingBulkFailedCount++
-                    _events.tryEmit(LibraryUiEvent.ShowMessage(res.message))
+                val totalDeleted = pendingBulkDeletedCount + removedCount
+                val totalFailed = pendingBulkFailedCount + dbFailCount
+                pendingBatchDeleteItems = emptyList()
+                pendingBulkDeletedCount = 0
+                pendingBulkFailedCount = 0
+                loadVideos()
+                emitEmptyTrashSummary(totalDeleted, totalFailed)
+            }
+            is VideoFileOperationResult.PartialSuccess,
+            is VideoFileOperationResult.Error -> {
+                val targetItems = pendingBatchDeleteItems
+                var verifiedRemovedCount = 0
+                var remainingFailedCount = 0
+                for (item in targetItems) {
+                    val isGone = videoRepository.checkMediaExistence(item.toVideoItem()) is MediaExistenceResult.Missing
+                    if (isGone) {
+                        val removed = trashRepository?.removeRecord(item.id) == true
+                        if (removed) {
+                            _trashExistenceMap.value = _trashExistenceMap.value - item.id
+                            verifiedRemovedCount++
+                        } else {
+                            remainingFailedCount++
+                        }
+                    } else {
+                        remainingFailedCount++
+                    }
                 }
-                is VideoFileOperationResult.RequiresPermission -> {
-                    pendingFileOp = res.pendingOp
-                    _events.tryEmit(LibraryUiEvent.LaunchWritePermission(res.intentSender))
-                    return
-                }
-                is VideoFileOperationResult.RequiresLegacyWritePermission -> {
-                    pendingFileOp = res.pendingOp
-                    _events.tryEmit(LibraryUiEvent.RequestLegacyWritePermission(res.permission))
-                    return
-                }
-                is VideoFileOperationResult.Error -> {
-                    pendingBulkFailedCount++
-                    _events.tryEmit(LibraryUiEvent.ShowMessage(res.message))
+                val totalDeleted = pendingBulkDeletedCount + verifiedRemovedCount
+                val totalFailed = pendingBulkFailedCount + remainingFailedCount
+                pendingBatchDeleteItems = emptyList()
+                pendingBulkDeletedCount = 0
+                pendingBulkFailedCount = 0
+                loadVideos()
+                if (totalDeleted == 0 && result is VideoFileOperationResult.Error) {
+                    _events.tryEmit(LibraryUiEvent.ShowMessage(result.message))
+                } else {
+                    emitEmptyTrashSummary(totalDeleted, totalFailed)
                 }
             }
         }
-        val count = pendingBulkDeletedCount
-        val failed = pendingBulkFailedCount
-        pendingBulkDeletedCount = 0
-        pendingBulkFailedCount = 0
-        loadVideos()
+    }
+
+    private suspend fun pruneTrashRecordsById(ids: List<Long>): Set<Long> {
+        if (ids.isEmpty()) return emptySet()
+        val removed = HashSet<Long>(ids.size)
+        for (id in ids.distinct()) {
+            if (trashRepository?.removeRecord(id) == true) {
+                _trashExistenceMap.value = _trashExistenceMap.value - id
+                removed.add(id)
+            }
+        }
+        return removed
+    }
+
+    private fun emitEmptyTrashSummary(count: Int, failed: Int) {
         val summaryMessage = when {
             count > 0 && failed == 0 -> "تم حذف $count فيديو من سلة المحذوفات"
             count > 0 && failed > 0 -> "تم حذف $count فيديو من السلة، وتعذر إكمال $failed عنصر"
@@ -814,7 +888,9 @@ class LibraryViewModel(
         val op = pendingFileOp
         pendingFileOp = null
         if (!granted || op == null) {
+            val preDeleted = pendingBulkDeletedCount
             pendingBulkTrashItems.clear()
+            pendingBatchDeleteItems = emptyList()
             pendingBulkDeletedCount = 0
             pendingBulkFailedCount = 0
             if (!granted) {
@@ -826,6 +902,15 @@ class LibraryViewModel(
                             "تمت إضافة النسخة المشفرة إلى الخزنة (${op.encryptedCount}) بنجاح، وأُزيلت ${op.deletedSoFar} نسخة عامة، وبقيت $remainingCount نسخة عامة لعدم منح الإذن"
                         } else {
                             "تمت إضافة النسخة المشفرة إلى الخزنة (${op.encryptedCount}) بنجاح، وبقيت النسخة العامة في المعرض لعدم منح إذن إزالتها"
+                        }
+                        _events.tryEmit(LibraryUiEvent.ShowMessage(msg))
+                    }
+                    is PendingVideoFileOp.BatchDeletePermanent -> {
+                        loadVideos()
+                        val msg = if (preDeleted > 0) {
+                            "تم حذف $preDeleted فيديو من السلة، وبقيت ${op.items.size} عناصر لعدم منح الإذن"
+                        } else {
+                            "لم يتم منح صلاحية حذف عناصر سلة المحذوفات نهائيًا"
                         }
                         _events.tryEmit(LibraryUiEvent.ShowMessage(msg))
                     }
@@ -921,6 +1006,10 @@ class LibraryViewModel(
                         }
                     }
                 }
+                is PendingVideoFileOp.BatchDeletePermanent -> {
+                    val res = videoRepository.completeBatchPermanentDeleteAfterPermission(op)
+                    handleBatchPermanentDeleteResult(res)
+                }
                 is PendingVideoFileOp.DeletePermanent -> {
                     val verifyResult = videoRepository.completePermanentDeleteAfterPermission(op.video, op.trashItemId)
                     if (verifyResult is VideoFileOperationResult.Success) {
@@ -933,28 +1022,17 @@ class LibraryViewModel(
                         if (removed && trashId != null) {
                             _trashExistenceMap.value = _trashExistenceMap.value - trashId
                         }
-                        if (pendingBulkTrashItems.isNotEmpty()) {
-                            if (removed) {
-                                pendingBulkDeletedCount++
-                            } else {
-                                pendingBulkFailedCount++
-                                val err = trashRepository?.trashError?.value
-                                    ?: "تعذر إزالة السجل من سلة المحذوفات"
-                                _events.tryEmit(LibraryUiEvent.ShowMessage(err))
-                            }
-                            processNextBulkDeleteItem()
+                        loadVideos()
+                        if (removed) {
+                            _events.tryEmit(LibraryUiEvent.ShowMessage("تم حذف الفيديو نهائيًا"))
                         } else {
-                            loadVideos()
-                            if (removed) {
-                                _events.tryEmit(LibraryUiEvent.ShowMessage("تم حذف الفيديو نهائيًا"))
-                            } else {
-                                val err = trashRepository?.trashError?.value
-                                    ?: "تم حذف الملف، لكن تعذر إزالة السجل من سلة المحذوفات"
-                                _events.tryEmit(LibraryUiEvent.ShowMessage(err))
-                            }
+                            val err = trashRepository?.trashError?.value
+                                ?: "تم حذف الملف، لكن تعذر إزالة السجل من سلة المحذوفات"
+                            _events.tryEmit(LibraryUiEvent.ShowMessage(err))
                         }
                     } else {
                         pendingBulkTrashItems.clear()
+                        pendingBatchDeleteItems = emptyList()
                         pendingBulkDeletedCount = 0
                         pendingBulkFailedCount = 0
                         handleFileOpResult(

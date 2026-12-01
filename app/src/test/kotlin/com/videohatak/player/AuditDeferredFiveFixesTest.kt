@@ -35,6 +35,7 @@ import com.videohatak.player.core.trash.repository.TrashRepositoryImpl
 import com.videohatak.player.core.trash.repository.TrashRestoreResult
 import com.videohatak.player.core.vault.model.VaultEntryState
 import com.videohatak.player.core.vault.model.VaultVideo
+import com.videohatak.player.core.vault.model.toVideoItem
 import com.videohatak.player.core.vault.thumbnail.VaultThumbnailLoader
 import com.videohatak.player.feature.player.PlayerViewModel
 import com.videohatak.player.feature.player.resolveOrientationRestoreOnExitPlayer

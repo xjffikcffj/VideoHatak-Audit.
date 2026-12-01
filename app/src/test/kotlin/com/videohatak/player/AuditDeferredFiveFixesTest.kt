@@ -50,6 +50,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -265,7 +266,7 @@ class AuditDeferredFiveFixesTest {
     }
 
     @Test
-    fun fix2_mediaStoreTrashRequiresConsent_denialPreservesOriginalAndKeepsDbClean() = runBlocking {
+    fun fix2_mediaStoreTrashRequiresConsent_denialPreservesOriginalAndKeepsDbClean() = runTest(testDispatcher) {
         val db = InMemoryTrashDbStore()
         val gateway = FakeSystemTrashGateway(createDummyIntentSender())
         val repo = TrashRepositoryImpl(dbStore = db, systemTrashGateway = gateway, ioDispatcher = testDispatcher)
@@ -302,7 +303,7 @@ class AuditDeferredFiveFixesTest {
     }
 
     @Test
-    fun fix3_refreshDiscoversExternalTrash_prunesExternalRestore_andRestoreRequiresSystemSuccess() = runBlocking {
+    fun fix3_refreshDiscoversExternalTrash_prunesExternalRestore_andRestoreRequiresSystemSuccess() = runTest(testDispatcher) {
         val db = InMemoryTrashDbStore()
         val gateway = FakeSystemTrashGateway(createDummyIntentSender())
         val externalUri = "content://media/external/video/media/301"
@@ -360,7 +361,7 @@ class AuditDeferredFiveFixesTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun fix4_vaultThumbnailLoader_blocksWhenLocked_wipesCacheAndTmpDirImmediately() = runBlocking {
+    fun fix4_vaultThumbnailLoader_blocksWhenLocked_wipesCacheAndTmpDirImmediately() = runTest(testDispatcher) {
         val video = VaultVideo(
             id = 42L,
             displayName = "خاص",
